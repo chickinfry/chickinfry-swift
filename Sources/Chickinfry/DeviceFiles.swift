@@ -115,10 +115,11 @@ final class DeviceFiles: Sendable {
         }
     }
 
-    func write(_ name: String, data: Data, excludeFromBackup: Bool = false,
+    func write(_ name: String, data: Data, limit: Int = DeviceLimits.bundleBytes,
+               excludeFromBackup: Bool = false,
                beforeRename: (@Sendable () throws -> Void)? = nil,
                syncDirectory: (Int32) -> Int32 = { fsync($0) }) throws {
-        guard data.count <= DeviceLimits.bundleBytes else { throw deviceError("device_storage_full") }
+        guard data.count <= limit else { throw deviceError("device_storage_full") }
         let temporary = ".write-" + UUID().uuidString
         let file = openat(descriptor, temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard file >= 0 else { throw Self.failure() }
@@ -159,6 +160,14 @@ final class DeviceFiles: Sendable {
     }
     #endif
 
+    func remove(_ name: String) throws {
+        if unlinkat(descriptor, name, 0) != 0 {
+            if errno == ENOENT { return }
+            throw Self.failure()
+        }
+        guard fsync(descriptor) == 0 else { throw Self.failure() }
+    }
+
     func discardPendingWrites() throws {
         for name in try FileManager.default.contentsOfDirectory(atPath: url.path)
             where name.hasPrefix(".write-") && UUID(uuidString: String(name.dropFirst(7))) != nil {
@@ -174,10 +183,17 @@ final class DeviceFiles: Sendable {
         var info = stat()
         guard fstat(file, &info) == 0 else { throw failure() }
         guard info.st_uid == getuid(), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG),
-              info.st_mode & 0o777 == 0o600, info.st_nlink == 1 else { throw deviceError() }
+              info.st_mode & 0o777 == 0o600, info.st_nlink == 1 else {
+            var error = deviceError()
+            error.storagePermission = true
+            throw error
+        }
     }
 
     private static func failure() -> ClientError {
-        deviceError(errno == ENOSPC || errno == EDQUOT ? "device_storage_full" : "device_storage_unavailable")
+        let code = errno
+        var error = deviceError(code == ENOSPC || code == EDQUOT ? "device_storage_full" : "device_storage_unavailable")
+        error.storagePermission = code == EACCES || code == EPERM || code == EROFS || code == ELOOP
+        return error
     }
 }

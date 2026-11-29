@@ -4,9 +4,11 @@ import FoundationNetworking
 #endif
 #if os(Linux) && ClientTransport
 import AsyncHTTPClient
+import Glibc
 import NIOCore
 import NIOHTTP1
 import NIOHTTPCompression
+import NIOPosix
 #elseif !canImport(Darwin)
 #error("ClientTransport trait is required on this platform")
 #endif
@@ -132,8 +134,14 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
         try await invoke(operation, input: input, as: outputType, isPublic: true)
     }
 
+    func cachedRead<Input: Encodable & Sendable, Output: Decodable & Sendable>(
+        _ operation: String, input: Input, as outputType: Output.Type, isPublic: Bool, read: OfflineRead<Output>
+    ) async throws -> Output {
+        try await invoke(operation, input: input, as: outputType, isPublic: isPublic, read: read)
+    }
+
     private func invoke<Input: Encodable & Sendable, Output: Decodable & Sendable>(
-        _ operation: String, input: Input, as outputType: Output.Type, isPublic: Bool
+        _ operation: String, input: Input, as outputType: Output.Type, isPublic: Bool, read: OfflineRead<Output>? = nil
     ) async throws -> Output {
         let deadline = CallDeadline(timeout: timeout)
         #if CHICKINFRY_CONFORMANCE
@@ -151,7 +159,9 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
         }
         let body: Data
         do {
-            body = try JSONEncoder().encode(input)
+            let encoder = JSONEncoder()
+            if read != nil { encoder.outputFormatting = .sortedKeys }
+            body = try encoder.encode(input)
         } catch {
             throw ClientError(code: "invalid_input", status: nil)
         }
@@ -162,6 +172,11 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
               let url = URL(string: origin + "/" + operation) else {
             throw ClientError(code: "invalid_input", status: nil)
         }
+        let device = (store as? DeviceSessionStore).flatMap { $0.hasDurableState ? $0 : nil }
+        if operation == "auth.logout", let device {
+            return try await logout(device: device, url: url, body: body, deadline: deadline,
+                                    as: outputType, isPublic: isPublic)
+        }
         let authenticates = isPublic && ["auth.signin", "auth.signup", "auth.identity", "auth.verify_email"].contains(operation)
         let snapshot = store == nil ? (record: nil, adopt: nil)
             : try await deadline.wait { try await invocationSession(authenticating: authenticates) }
@@ -169,6 +184,8 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
         guard store == nil || stored != nil || (isPublic && operation != "auth.refresh") else {
             throw ClientError(code: "missing_session", status: nil)
         }
+
+        let cacheKey = device == nil ? nil : read.map { DeviceReadCache.key(operation: operation, revision: $0.revision, body: body) }
 
         func perform(_ session: SessionRecord?, adopt: SessionAdoption?, final: Bool) async throws -> Output {
             let accept: (@Sendable (Data, Int) async throws -> Void)?
@@ -187,9 +204,33 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
                     try await deadline.wait { try await adopt(record) }
                 }
             } else { accept = nil }
-            let output = try await exchange(url: url, body: body, bearer: operation == "auth.refresh" && store != nil
+            let cacheSession = session.flatMap { $0.deviceAuthGeneration == nil ? nil : $0 }
+            let transform: (@Sendable (Output, Data) async throws -> Output)?
+            if let read, let device, let cacheKey, let cacheSession {
+                transform = { output, wire in
+                    let fields = try OfflineReadField.record(read.fields).project(JSONSerialization.jsonObject(with: wire))
+                    let data = try JSONSerialization.data(withJSONObject: fields, options: .withoutEscapingSlashes)
+                    let entry = try await deadline.wait { try await device.readCache(cacheKey, session: cacheSession, response: data) }
+                    return read.attach(output, entry?.metadata(fromCache: false) ?? .online)
+                }
+            } else if let read {
+                transform = { output, _ in read.attach(output, .online) }
+            } else { transform = nil }
+            let output: Output
+            do {
+                output = try await exchange(url: url, body: body, bearer: operation == "auth.refresh" && store != nil
                                             ? nil : session?.accessToken ?? bearer,
-                                            deadline: deadline, as: outputType, finalExchange: final, accept: accept)
+                                            deadline: deadline, as: outputType, finalExchange: final,
+                                            accept: accept, transform: transform)
+            } catch let error as ClientError where error.connectionLoss && !final {
+                guard let read, let device, let cacheKey, let cacheSession else { throw error }
+                let entry = try await deadline.wait { try await device.readCache(cacheKey, session: cacheSession, response: nil) }
+                guard let entry else { throw ClientError(code: "offline_cache_miss", status: nil) }
+                guard let cached = try? JSONDecoder().decode(outputType, from: entry.data) else {
+                    throw offlineStorageError(deviceError("device_storage_corrupt"))
+                }
+                return read.attach(cached, entry.metadata(fromCache: true))
+            }
             if operation == "auth.logout", let store, let session {
                 let removed = try await deadline.wait {
                     try await store.coordinator.clearAuthenticated(session, store: store)
@@ -224,19 +265,69 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
         }
     }
 
+    private func logout<Output: Decodable & Sendable>(
+        device: DeviceSessionStore, url: URL, body: Data, deadline: CallDeadline,
+        as outputType: Output.Type, isPublic: Bool
+    ) async throws -> Output {
+        let before = try await deadline.wait { try await device.snapshot() }
+        let stored = try before.session ?? before.state.session?.restore(generation: before.generation)
+        var cleanupFailure: ClientError?
+        do {
+            guard try await deadline.wait({ try await device.logout(ifGeneration: before.generation) }) else {
+                throw ClientError(code: "session_changed", status: nil)
+            }
+        } catch let failure as ClientError where failure.code == "offline_storage_error" {
+            cleanupFailure = failure
+        }
+        #if CHICKINFRY_CONFORMANCE
+        if let stored { Conformance.call?.clear(stored, true) }
+        #endif
+        guard stored != nil || isPublic else {
+            throw cleanupFailure ?? ClientError(code: "missing_session", status: nil)
+        }
+
+        func revoke(_ session: SessionRecord?, final: Bool) async throws -> Output {
+            try await exchange(url: url, body: body, bearer: session?.accessToken, deadline: deadline,
+                               as: outputType, finalExchange: final)
+        }
+        let output: Output
+        do {
+            do { output = try await revoke(stored, final: stored == nil) }
+            catch let rejection as ServerRejection
+                where rejection.error.code == "invalid_token" && rejection.error.status == 401 {
+                guard let stored, !before.state.refreshUncertain else { throw rejection }
+                // Revoke with a rotated credential without restoring the signed-out login.
+                let refreshed = try await exchangeRefresh(stored, deadline: deadline)
+                guard stored.sameLogin(as: refreshed) else { throw ClientError(code: "session_changed", status: nil) }
+                output = try await revoke(refreshed, final: true)
+            }
+        } catch {
+            let remote = (error as? ServerRejection)?.error as (any Error)? ?? error
+            if let cleanupFailure {
+                throw ClientError(code: cleanupFailure.code, status: nil, underlying: remote, reason: cleanupFailure.reason)
+            }
+            throw remote
+        }
+        if let cleanupFailure { throw cleanupFailure }
+        return output
+    }
+
     private func refreshSession(_ stored: SessionRecord, store: any SessionStore) async throws -> SessionRecord? {
         try await store.coordinator.refresh(expected: stored, store: store) {
-            let deadline = CallDeadline(timeout: timeout)
-            let bytes = try JSONEncoder().encode(RefreshInput(refresh_token: stored.refreshToken))
-            let output: RefreshOutput = try await exchange(
-                url: URL(string: origin + "/auth.refresh")!, body: bytes, bearer: nil,
-                deadline: deadline, as: RefreshOutput.self)
-            let refreshed = try output.record(origin: origin)
-            #if CHICKINFRY_CONFORMANCE
-            Conformance.call?.credentials(refreshed)
-            #endif
-            return refreshed
+            try await exchangeRefresh(stored, deadline: CallDeadline(timeout: timeout))
         }
+    }
+
+    private func exchangeRefresh(_ stored: SessionRecord, deadline: CallDeadline) async throws -> SessionRecord {
+        let bytes = try JSONEncoder().encode(RefreshInput(refresh_token: stored.refreshToken))
+        let output: RefreshOutput = try await exchange(
+            url: URL(string: origin + "/auth.refresh")!, body: bytes, bearer: nil,
+            deadline: deadline, as: RefreshOutput.self)
+        let refreshed = try output.record(origin: origin)
+        #if CHICKINFRY_CONFORMANCE
+        Conformance.call?.credentials(refreshed)
+        #endif
+        return refreshed
     }
 
     func realtimeRenewal() -> RealtimeRenewal? {
@@ -278,7 +369,8 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
 
     private func exchange<Output: Decodable & Sendable>(
         url: URL, body: Data, bearer: String?, deadline: CallDeadline, as outputType: Output.Type,
-        finalExchange: Bool = false, accept: (@Sendable (Data, Int) async throws -> Void)? = nil
+        finalExchange: Bool = false, accept: (@Sendable (Data, Int) async throws -> Void)? = nil,
+        transform: (@Sendable (Output, Data) async throws -> Output)? = nil
     ) async throws -> Output {
         #if CHICKINFRY_CONFORMANCE
         let observation = Conformance.call
@@ -351,11 +443,12 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
             throw ClientError(code: "invalid_response", status: status)
         }
         do { _ = try deadline.remaining() }
-        catch let error as ClientError { throw ClientError(code: error.reason, status: status) }
+        catch let error as ClientError { throw ClientError(code: error.detail, status: status) }
         #if CHICKINFRY_CONFORMANCE
         observation?.confirmedOutcome()
         #endif
         try await accept?(response.body, status)
+        if let transform { return try await transform(output, response.body) }
         return output
     }
 
@@ -495,6 +588,17 @@ private final class ReceivedResponse: @unchecked Sendable {
 
 #if os(Linux) && ClientTransport
 extension HTTPTransport {
+    private static func isConnectionLoss(_ error: any Error) -> Bool {
+        if (error as? HTTPClientError) == .remoteConnectionClosed { return true }
+        if let error = error as? IOError {
+            return [ENETDOWN, ENETUNREACH, EHOSTUNREACH, ECONNREFUSED, ECONNRESET, ETIMEDOUT].contains(error.errnoCode)
+        }
+        if case .unknown = error as? SocketAddressError { return true }
+        guard let connection = error as? NIOConnectionError else { return false }
+        let failures = connection.connectionErrors.map(\.error) + [connection.dnsAError, connection.dnsAAAAError].compactMap { $0 }
+        return !failures.isEmpty && failures.allSatisfy(isConnectionLoss)
+    }
+
     @TaskLocal static var inspectLinuxResponseBuffer: (@Sendable (Int) -> Void)?
 
     private static func exchangeLinux(url: URL, body: Data, bearer: String?,
@@ -551,7 +655,8 @@ extension HTTPTransport {
                     reason = "transport_error"
                 }
             }
-            result = .failure(ClientError(code: reason, status: receiver.status))
+            result = .failure(ClientError(code: reason, status: receiver.status,
+                                          connectionLoss: reason == "transport_error" && isConnectionLoss(error)))
         }
         receiver.releaseTask()
         // An in-flight connection may need its own deadline to finish closing.
@@ -668,7 +773,7 @@ private final class ResponseReceiver: NSObject, URLSessionDataDelegate, @uncheck
 
     func fail(code: String) { finish(code: code) }
 
-    private func finish(code: String?, cancelTask: Bool = true) {
+    private func finish(code: String?, cancelTask: Bool = true, connectionLoss: Bool = false) {
         let completion = lock.withLock { () -> (
             CheckedContinuation<ReceivedResponse, any Error>?, URLSessionDataTask?, Task<Void, Never>?,
             ReceivedResponse
@@ -697,7 +802,7 @@ private final class ResponseReceiver: NSObject, URLSessionDataDelegate, @uncheck
                 #endif
                 task.cancel()
             }
-            continuation?.resume(throwing: ClientError(code: code, status: response.status))
+            continuation?.resume(throwing: ClientError(code: code, status: response.status, connectionLoss: connectionLoss))
         } else {
             continuation?.resume(returning: response)
         }
@@ -798,7 +903,11 @@ private final class ResponseReceiver: NSObject, URLSessionDataDelegate, @uncheck
             let urlError = error as? URLError
             let code = urlError?.code == .timedOut ? "timeout"
                 : urlError?.code == .cancelled ? "cancelled" : "transport_error"
-            finish(code: code, cancelTask: false)
+            let connectionLoss = urlError.map {
+                [URLError.Code.notConnectedToInternet, .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost,
+                 .networkConnectionLost, .internationalRoamingOff, .dataNotAllowed].contains($0.code)
+            } ?? false
+            finish(code: code, cancelTask: false, connectionLoss: connectionLoss)
         } else {
             finish(code: nil)
         }

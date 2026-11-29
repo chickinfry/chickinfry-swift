@@ -169,7 +169,7 @@ public actor SessionCoordinator: CustomStringConvertible, CustomDebugStringConve
                         return nil
                     }
                     return snapshot.session
-                } catch let error as ClientError where error.reason == "device_storage_unavailable" {
+                } catch let error as ClientError where error.detail == "device_storage_unavailable" {
                     // E1 remains usable when storage cannot report a newer authentication boundary.
                 }
             }
@@ -227,7 +227,7 @@ public actor SessionCoordinator: CustomStringConvertible, CustomDebugStringConve
                 memoryLocalGeneration = local
             }
         } catch let error as ClientError
-            where !error.devicePreparation && (error.reason == "device_storage_unavailable" || error.reason == "device_storage_full") {
+            where !error.devicePreparation && (error.detail == "device_storage_unavailable" || error.detail == "device_storage_full") {
             _ = error
         } catch {
             discardVolatileSession()

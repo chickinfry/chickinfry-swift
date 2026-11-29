@@ -4,7 +4,7 @@ import XCTest
 import MachO
 #endif
 import Testing
-@_spi(DeviceStorage) @testable import Chickinfry
+@_spi(DeviceStorage) @_spi(Generated) @testable import Chickinfry
 #if canImport(Security)
 import Security
 #endif
@@ -1674,3 +1674,340 @@ func deviceRejoinExplicitAuthenticationClearsObservedPeerMarks(cleanupFails: Boo
     }
 }
 #endif
+
+@Test func offlineReadUsesValidatedDeviceData() async throws {
+    try await withDeviceFixture { root, app in
+        let server = try LoopbackServer([
+            .reply(200, Data(#"{"items":[],"extra":"never stored"}"#.utf8)),
+            .reply(401, Data(#"{"error":"unauthenticated"}"#.utf8)),
+            .reply(403, Data(#"{"error":"permission_denied"}"#.utf8)),
+            .reply(409, Data(#"{"error":"already_exists"}"#.utf8)),
+            .reply(200, Data(#"{"items":false}"#.utf8)),
+        ])
+        let makeStore = { try DeviceSessionStore(origin: server.origin, app: app, project: "project",
+                                                  environment: "test", persist: .dir(root.path), keychainCalls: nil, protected: false) }
+        let store = try makeStore()
+        try await store.save(deviceRecord(origin: server.origin))
+        let transport = try HTTPTransport(origin: server.origin).withSession(store)
+        let online: OfflineTestOutput
+        do {
+            online = try await offlineTestRead(transport)
+            #expect(online.items.isEmpty)
+            #expect(online.metadata?.fromCache == false)
+            #expect(online.metadata?.pending == false)
+            #expect(online.metadata?.storedAt != nil)
+            for (status, code) in [(401, "unauthenticated"), (403, "permission_denied"), (409, "already_exists")] {
+                do {
+                    _ = try await offlineTestRead(transport)
+                    Issue.record("Expected server rejection")
+                } catch let error as OperationError {
+                    #expect(error.status == status && error.code == code)
+                }
+            }
+            await deviceFailure("internal") { _ = try await offlineTestRead(transport) }
+        } catch {
+            await server.stop()
+            throw error
+        }
+        #expect(await server.log.requests.map(\.path) == Array(repeating: "/notes.list", count: 5))
+        await server.stop()
+        let restored = try makeStore()
+        let restarted = try HTTPTransport(origin: server.origin).withSession(restored)
+        let cached = try await offlineTestRead(restarted)
+        #expect(cached.items.isEmpty)
+        #expect(cached.metadata?.fromCache == true)
+        #expect(cached.metadata?.storedAt == online.metadata?.storedAt)
+        await deviceFailure("offline_cache_miss") { _ = try await offlineTestRead(restarted, input: "other") }
+        await deviceFailure("offline_cache_miss") { _ = try await offlineTestRead(restarted, revision: "other") }
+        await deviceFailure("offline_cache_miss") { _ = try await offlineTestRead(restarted, operation: "notes.other") }
+        let saved = try #require(try await restored.load())
+        for (project, environment) in [("other", "test"), ("project", "other")] {
+            let other = try DeviceSessionStore(origin: server.origin, app: app, project: project,
+                                               environment: environment, persist: .dir(root.path))
+            try await other.save(saved)
+            let isolated = try HTTPTransport(origin: server.origin).withSession(other)
+            await deviceFailure("offline_cache_miss") { _ = try await offlineTestRead(isolated) }
+        }
+        await deviceFailure("offline_unavailable") {
+            let _: OfflineTestOutput = try await restarted.invokeOfflineDisabled("notes.list", input: ["query": "first"],
+                                                                                  as: OfflineTestOutput.self, isPublic: false)
+        }
+        await deviceFailure("unavailable") {
+            let _: [String: String] = try await restarted.invoke("auth.logout", input: [String: String]())
+        }
+        #expect(try await restored.load() == nil)
+        let nextUser = try makeStore()
+        try await nextUser.save(deviceRecord(origin: server.origin))
+        let afterLogout = try HTTPTransport(origin: server.origin).withSession(nextUser)
+        await deviceFailure("offline_cache_miss") { _ = try await offlineTestRead(afterLogout) }
+    }
+}
+
+private struct OfflineTestOutput: Decodable, Sendable {
+    let items: [String]
+    var metadata: OfflineReadMetadata?
+    enum CodingKeys: String, CodingKey { case items }
+}
+
+private func offlineTestRead(_ transport: any Transport, input: String = "first",
+                             revision: String = "first", operation: String = "notes.list") async throws -> OfflineTestOutput {
+    try await transport.invokeOfflineRead(operation, input: ["query": input], as: OfflineTestOutput.self,
+                                          isPublic: false, revision: revision, fields: ["items": .value]) { output, metadata in
+        var result = output
+        result.metadata = metadata
+        return result
+    }
+}
+
+@Test func offlineReadSurvivesCredentialRotation() async throws {
+    try await withDeviceFixture { root, app in
+        let original = try deviceRecord()
+        let rotated = try deviceRecord()
+        let refresh = try JSONEncoder().encode([
+            "access_token": rotated.accessToken, "refresh_token": rotated.refreshToken,
+            "expires_at": rotated.expiresAt, "refresh_expires_at": rotated.refreshExpiresAt,
+            "user_id": original.userID, "session_id": original.sessionID,
+        ])
+        let gate = PeerGate()
+        let server = try LoopbackServer([
+            .gatedReply(200, Data(#"{"items":["first"]}"#.utf8), gate),
+            .reply(401, Data(#"{"error":"invalid_token"}"#.utf8)),
+            .reply(200, refresh),
+            .reply(200, Data(#"{"items":["second"]}"#.utf8)),
+        ])
+        let store = try DeviceSessionStore(origin: server.origin, app: app, project: "project",
+                                           environment: "test", persist: .dir(root.path))
+        let record = try SessionRecord(origin: server.origin, accessToken: original.accessToken,
+                                       refreshToken: original.refreshToken, expiresAt: original.expiresAt,
+                                       refreshExpiresAt: original.refreshExpiresAt, userID: original.userID,
+                                       sessionID: original.sessionID)
+        try await store.save(record)
+        let transport = try HTTPTransport(origin: server.origin).withSession(store)
+        let first = Task { try await offlineTestRead(transport) }
+        let online: OfflineTestOutput
+        do {
+            await server.log.waitForRequests(1)
+            let second = try await offlineTestRead(transport, input: "second")
+            #expect(second.items == ["second"])
+            let current = try #require(try await store.load())
+            let credentialsRotated = current.accessToken == rotated.accessToken && current.refreshToken == rotated.refreshToken
+            #expect(credentialsRotated)
+            await gate.open()
+            online = try await first.value
+        } catch {
+            await gate.open()
+            _ = await first.result
+            await server.stop()
+            throw error
+        }
+        #expect(await server.log.requests.map(\.path) == ["/notes.list", "/notes.list", "/auth.refresh", "/notes.list"])
+        await server.stop()
+        #expect(online.items == ["first"])
+        #expect(online.metadata?.fromCache == false)
+        let cached = try await offlineTestRead(transport)
+        #expect(cached.items == online.items)
+        #expect(cached.metadata?.fromCache == true)
+        #expect(cached.metadata?.storedAt == online.metadata?.storedAt)
+    }
+}
+
+#if os(Linux)
+@Test func offlineReadDistinguishesDisconnectFromTruncatedResponse() async throws {
+    try await withDeviceFixture { root, app in
+        let server = try LoopbackServer([
+            .reply(200, Data(#"{"items":["saved"]}"#.utf8)), .disconnect, .disconnect, .truncated, .truncated,
+        ])
+        let store = try DeviceSessionStore(origin: server.origin, app: app, project: "project",
+                                           environment: "test", persist: .dir(root.path))
+        try await store.save(deviceRecord(origin: server.origin))
+        let transport = try HTTPTransport(origin: server.origin).withSession(store)
+        func disabled() async throws -> OfflineTestOutput {
+            try await transport.invokeOfflineDisabled("notes.list", input: ["query": "first"],
+                                                      as: OfflineTestOutput.self, isPublic: false)
+        }
+        do {
+            _ = try await offlineTestRead(transport)
+            do {
+                let cached = try await offlineTestRead(transport)
+                #expect(cached.items == ["saved"])
+                #expect(cached.metadata?.fromCache == true)
+            } catch {
+                Issue.record("Expected the saved result after the peer closed: \(error)")
+            }
+            await deviceFailure("offline_unavailable") { _ = try await disabled() }
+            for offlineDisabled in [false, true] {
+                do {
+                    _ = try await offlineDisabled ? disabled() : offlineTestRead(transport)
+                    Issue.record("Expected the incomplete HTTP response to fail")
+                } catch let error as ClientError {
+                    #expect(error.code == "unavailable")
+                    #expect(error.status == 200)
+                }
+            }
+        } catch {
+            await server.stop()
+            throw error
+        }
+        #expect(await server.log.requests.map(\.path) == Array(repeating: "/notes.list", count: 5))
+        await server.stop()
+    }
+}
+#endif
+
+@Test func offlineReadExpiresAcrossRestartAndClockRollback() async throws {
+    try await withDeviceFixture { root, app in
+        let store = try deviceStore(root, app)
+        let record = try deviceRecord()
+        try await store.save(record)
+        let session = try #require(try await store.load())
+        let written = try #require(try await store.readCache("key", session: session, response: Data("{}".utf8)))
+        let before = try await store.readCache("key", session: session, response: nil, now: written.storedAt.addingTimeInterval(1))
+        #expect(before?.storedAt == written.storedAt)
+        let expiry = try #require(ISO8601DateFormatter().date(from: record.expiresAt))
+        await deviceFailure("unauthenticated") {
+            _ = try await store.readCache("key", session: session, response: nil, now: expiry)
+        }
+        let restarted = try deviceStore(root, app)
+        let restored = try #require(try await restarted.load())
+        await deviceFailure("unauthenticated") {
+            _ = try await restarted.readCache("key", session: restored, response: nil, now: written.storedAt)
+        }
+    }
+}
+
+@Test func offlineReadDistinguishesStorageFailuresAndFencesFailedDeletion() async throws {
+    try await withDeviceFixture { root, app in
+        let store = try deviceStore(root, app)
+        try await store.save(deviceRecord())
+        let session = try #require(try await store.load())
+        let body = Data("{}".utf8)
+        _ = try await store.readCache("key", session: session, response: body)
+        let paths = try #require(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil))
+        let cache = try #require(paths.compactMap { $0 as? URL }.first { $0.lastPathComponent == DeviceReadCache.file })
+        func failure(_ reason: String, _ work: () async throws -> Void) async {
+            do { try await work(); Issue.record("Expected offline storage failure") }
+            catch let error as ClientError {
+                #expect(error.code == "offline_storage_error")
+                #expect(error.reason == reason)
+            } catch { Issue.record("Unexpected offline storage failure type") }
+        }
+
+        // Bypass the HTTP response limit to exercise the cache byte-limit guard.
+        await failure("capacity") {
+            let bytes = Data(repeating: 0, count: DeviceReadCache.limit)
+            _ = try await store.readCache("oversized", session: session, response: bytes)
+        }
+        #expect(try await store.readCache("oversized", session: session, response: nil) == nil)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: cache.path)
+        await failure("permission") { _ = try await store.readCache("key", session: session, response: nil) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: cache.path)
+        try Data("broken".utf8).write(to: cache)
+        await failure("corrupt") { _ = try await store.readCache("key", session: session, response: nil) }
+
+        // A directory at the cache path makes unlink fail after the local session has been cleared.
+        try FileManager.default.removeItem(at: cache)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: false)
+        do {
+            _ = try await store.logout(ifGeneration: store.snapshot().generation)
+            Issue.record("Expected offline cache deletion failure")
+        } catch let error as ClientError {
+            #expect(error.code == "offline_storage_error")
+        }
+        let restarted = try deviceStore(root, app)
+        #expect(try await restarted.load() == nil)
+        await deviceFailure("unauthenticated") {
+            _ = try await restarted.readCache("key", session: session, response: nil)
+        }
+    }
+}
+
+@Test func offlineReadDoesNotRecreateCacheAfterLogout() async throws {
+    try await withDeviceFixture { root, app in
+        let gate = PeerGate()
+        let server = try LoopbackServer([
+            .reply(200, Data(#"{"items":[]}"#.utf8)),
+            .gatedReply(200, Data(#"{"items":[]}"#.utf8), gate),
+            .reply(200, Data("{}".utf8)),
+        ])
+        let store = try DeviceSessionStore(origin: server.origin, app: app, project: "project",
+                                           environment: "test", persist: .dir(root.path))
+        try await store.save(deviceRecord(origin: server.origin))
+        let transport = try HTTPTransport(origin: server.origin).withSession(store)
+        do {
+            _ = try await offlineTestRead(transport)
+            let late = Task { try await offlineTestRead(transport) }
+            do {
+                await server.log.waitForRequests(2)
+                let _: [String: String] = try await transport.invoke("auth.logout", input: [String: String]())
+            } catch {
+                await gate.open()
+                _ = await late.result
+                throw error
+            }
+            await gate.open()
+            await deviceFailure("unauthenticated") { _ = try await late.value }
+            let paths = try #require(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil))
+            #expect(!paths.compactMap { $0 as? URL }.contains { $0.lastPathComponent == DeviceReadCache.file })
+        } catch {
+            await server.stop()
+            throw error
+        }
+        await server.stop()
+    }
+}
+
+@Test(arguments: [true, false])
+func offlineReadLogoutPreservesSessionRevocation(refreshInFlight: Bool) async throws {
+    try await withDeviceFixture { root, app in
+        let original = try deviceRecord()
+        let rotated = try deviceRecord()
+        let refresh = try JSONEncoder().encode([
+            "access_token": rotated.accessToken, "refresh_token": rotated.refreshToken,
+            "expires_at": rotated.expiresAt, "refresh_expires_at": rotated.refreshExpiresAt,
+            "user_id": original.userID, "session_id": original.sessionID,
+        ])
+        let gate = PeerGate()
+        let server = try LoopbackServer([
+            .reply(200, Data(#"{"items":[]}"#.utf8)),
+            .reply(401, Data(#"{"error":"invalid_token"}"#.utf8)),
+            refreshInFlight ? .gatedReply(200, refresh, gate) : .reply(200, refresh),
+            .reply(200, Data("{}".utf8)),
+        ])
+        let record = try SessionRecord(origin: server.origin, accessToken: original.accessToken,
+                                       refreshToken: original.refreshToken, expiresAt: original.expiresAt,
+                                       refreshExpiresAt: original.refreshExpiresAt, userID: original.userID,
+                                       sessionID: original.sessionID)
+        let store = try DeviceSessionStore(origin: server.origin, app: app, project: "project",
+                                           environment: "test", persist: .dir(root.path))
+        try await store.save(record)
+        let transport = try HTTPTransport(origin: server.origin).withSession(store)
+        var read: Task<OfflineTestOutput, any Error>?
+        do {
+            _ = try await offlineTestRead(transport)
+            if refreshInFlight {
+                read = Task { try await offlineTestRead(transport) }
+                await server.log.waitForRequests(3)
+                #expect(try await store.snapshot().state.refreshUncertain)
+            }
+            let _: [String: String] = try await transport.invoke("auth.logout", input: [String: String]())
+        } catch {
+            await gate.open()
+            _ = await read?.result
+            await server.stop()
+            throw error
+        }
+        await gate.open()
+        if let read {
+            await deviceFailure("unauthenticated") { _ = try await read.value }
+        }
+        await server.stop()
+        let requests = await server.log.requests
+        #expect(requests.map(\.path) == [
+            "/notes.list", refreshInFlight ? "/notes.list" : "/auth.logout", "/auth.refresh", "/auth.logout",
+        ])
+        #expect(requests.last?.headers["authorization"] == "Bearer " + (refreshInFlight ? original.accessToken : rotated.accessToken))
+        #expect(try await store.load() == nil)
+        let paths = try #require(FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil))
+        #expect(!paths.compactMap { $0 as? URL }.contains { $0.lastPathComponent == DeviceReadCache.file })
+    }
+}

@@ -2,21 +2,28 @@ import Foundation
 
 /// A safe failure code and the HTTP status, when a response was observed.
 public struct ClientError: Error, Sendable, LocalizedError, CustomStringConvertible, CustomNSError {
-    let reason: String
+    let detail: String
     public let status: Int?
+    /// A device storage failure category, when the code is offline_storage_error.
+    public let reason: String?
+    let connectionLoss: Bool
+    var storagePermission = false
 
     @_spi(Generated) public static var invalidArgument: ClientError { ClientError(code: "invalid_input", status: nil) }
 
     private let underlying: (any Error)?
 
-    init(code: String, status: Int?, underlying: (any Error)? = nil) {
+    init(code: String, status: Int?, underlying: (any Error)? = nil,
+         connectionLoss: Bool = false, reason: String? = nil) {
+        self.connectionLoss = connectionLoss && status == nil
+        self.reason = reason
         self.underlying = underlying
-        self.reason = code == "invalid_token" && status == 401 ? "refresh_blocked" : code
+        self.detail = code == "invalid_token" && status == 401 ? "refresh_blocked" : code
         self.status = code == "invalid_token" && status == 401 ? nil : status
     }
 
     public var code: String {
-        switch reason {
+        switch detail {
         case "invalid_origin", "invalid_input", "invalid_operation", "invalid_request", "invalid_timeout":
             return "invalid_argument"
         case "invalid_token":
@@ -34,8 +41,9 @@ public struct ClientError: Error, Sendable, LocalizedError, CustomStringConverti
         case "device_storage_version_unsupported": return "unimplemented"
         case "invalid_response": return "internal"
         case "internal", "permission_denied", "resource_exhausted", "data_loss", "deadline_exceeded",
-             "failed_precondition", "unauthenticated", "unavailable", "canceled", "invalid_argument":
-            return reason
+             "failed_precondition", "unauthenticated", "unavailable", "canceled", "invalid_argument",
+             "offline_cache_miss", "offline_unavailable", "offline_storage_error":
+            return detail
         default: return "unknown"
         }
     }
@@ -50,7 +58,7 @@ public struct ClientError: Error, Sendable, LocalizedError, CustomStringConverti
     public var errorDescription: String? { description }
 
     public var description: String {
-        switch reason {
+        switch detail {
         case "invalid_origin", "origin_mismatch":
             "The server origin is invalid. Use HTTPS or an explicit loopback HTTP origin without credentials, a path, query, or fragment."
         case "invalid_input":
@@ -83,6 +91,12 @@ public struct ClientError: Error, Sendable, LocalizedError, CustomStringConverti
             "The operation was cancelled and its result may be unknown. Check the operation's result before trying again."
         case "transport_error":
             "The operation could not complete and its result may be unknown. Check your connection and the operation's result before trying again."
+        case "offline_cache_miss":
+            "No cached result for this operation and input."
+        case "offline_unavailable":
+            "This operation is unavailable offline."
+        case "offline_storage_error":
+            "The offline result could not be stored or restored on this device."
         case "invalid_response":
             "The server returned an invalid response. Check that the client and server contracts match before trying again."
         default:

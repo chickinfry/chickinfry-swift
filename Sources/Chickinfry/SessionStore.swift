@@ -81,7 +81,7 @@ func sessionStoreCall<Value: Sendable>(
     _ operation: @Sendable () async throws -> Value
 ) async throws -> Value {
     do { return try await operation() }
-    catch let error as ClientError where DeviceLimits.errorCodes.contains(error.reason) { throw error }
+    catch let error as ClientError where DeviceLimits.errorCodes.contains(error.detail) { throw error }
     catch { throw ClientError(code: "session_store_error", status: nil) }
 }
 

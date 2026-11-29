@@ -313,7 +313,7 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
         } catch {
             guard preparingAuthentication else { throw error }
             if let error = error as? ClientError,
-               error.reason == "device_storage_corrupt" || error.reason == "device_storage_version_unsupported" { throw error }
+               error.detail == "device_storage_corrupt" || error.detail == "device_storage_version_unsupported" { throw error }
             var failure = deviceError()
             failure.devicePreparation = true
             throw failure
@@ -468,7 +468,7 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
                 return (.settled(try snapshotValue(state)), true)
             }
         } catch let error as ClientError
-            where error.reason == "device_storage_unavailable" || error.reason == "device_storage_full" {
+            where error.detail == "device_storage_unavailable" || error.detail == "device_storage_full" {
             let blocked = !pending.installsSession || recoveryBlocked(observed.state)
                 || (observed.state.refreshUncertain && !pending.ownsRefresh)
             return .memory(observed, blocked: blocked, recovery: pending)
@@ -574,10 +574,50 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
         return installed
     }
 
+    nonisolated var hasDurableState: Bool {
+        if case .some(.disabled) = persist { return false }
+        return true
+    }
+
+    func readCache(_ key: String, session expected: SessionRecord, response: Data?,
+                   now: Date = Date()) throws -> DeviceReadCache.Entry? {
+        var expired = false
+        let entry: DeviceReadCache.Entry?
+        do {
+            entry = try transactionWithFiles { state, files in
+                guard !Task.isCancelled else { throw ClientError(code: "cancelled", status: nil) }
+                guard let files, let session = state.session, session.origin == expected.origin,
+                      session.userID == expected.userID, session.sessionID == expected.sessionID,
+                      state.authGeneration == expected.deviceAuthGeneration,
+                      state.authenticationSwitches.isEmpty, !state.refreshUncertain, !recoveryBlocked(state) else {
+                    throw ClientError(code: "session_changed", status: nil)
+                }
+                var cache = try DeviceReadCache.load(from: files, state: state, session: session)
+                let previousTime = max(cache.observedAt, Date(timeIntervalSince1970: Double(state.observedAt)))
+                cache.observedAt = max(now, previousTime)
+                if let response {
+                    let entry = DeviceReadCache.Entry(storedAt: now, data: response)
+                    cache.entries[key] = entry
+                    try cache.save(to: files, keeping: key)
+                    return (entry, false)
+                }
+                expired = try now < previousTime || cache.observedAt >= deviceDate(session.expiresAt)
+                if cache.observedAt > previousTime { try cache.save(to: files) }
+                return (expired ? nil : cache.entries[key], false)
+            }
+        } catch let error as ClientError where !DeviceLimits.errorCodes.contains(error.detail) {
+            throw error
+        } catch {
+            throw offlineStorageError(error)
+        }
+        if expired { throw ClientError(code: "refresh_blocked", status: nil) }
+        return entry
+    }
+
     public func logout(ifGeneration: UInt64) async throws -> Bool {
         let floor = await coordinator.authenticationGenerationFloor()
         do {
-            let removed = try transaction { state in
+            let removed = try transactionWithFiles(purgeReadCache: true) { state, _ in
                 guard state.generation == ifGeneration else { return (false, false) }
                 try state.advanceAuthentication(after: floor)
                 try state.advance()
@@ -591,7 +631,7 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
             if removed { await coordinator.discardVolatileSession() }
             return removed
         } catch let error as ClientError {
-            context.block(error)
+            if error.code != "offline_storage_error" { context.block(error) }
             await coordinator.discardVolatileSession()
             throw error
         }
@@ -642,10 +682,15 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
     }
 
     private func transaction<Value>(_ action: (inout DeviceState) throws -> (Value, Bool)) throws -> Value {
+        try transactionWithFiles { state, _ in try action(&state) }
+    }
+
+    private func transactionWithFiles<Value>(purgeReadCache: Bool = false,
+                                              _ action: (inout DeviceState, DeviceFiles?) throws -> (Value, Bool)) throws -> Value {
         try context.check()
         if case .some(.disabled) = persist {
             var state = memory
-            let (value, changed) = try action(&state)
+            let (value, changed) = try action(&state, nil)
             if changed { _ = try state.encoded(); memory = state }
             return value
         }
@@ -679,10 +724,15 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
             let bytes = try read(identity: identity, files: files)
             var state = try decode(bytes, identity: identity)
             try files.discardPendingWrites()
-            let (value, changed) = try action(&state)
+            let (value, changed) = try action(&state, files)
             if changed {
                 try state.prune(now: Int64(Date().timeIntervalSince1970))
                 try write(state.encoded(), identity: identity, files: files, creating: false)
+                if purgeReadCache {
+                    // Commit the session fence first so a failed cache deletion cannot restore access.
+                    do { try files.remove(DeviceReadCache.file) }
+                    catch { throw offlineStorageError(error) }
+                }
             }
             return value
         }
@@ -714,7 +764,7 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
             }
             _ = try state.encoded()
             return state
-        } catch let error as ClientError where DeviceLimits.errorCodes.contains(error.reason) { throw error }
+        } catch let error as ClientError where DeviceLimits.errorCodes.contains(error.detail) { throw error }
         catch { throw deviceError("device_storage_corrupt") }
     }
 
@@ -779,6 +829,10 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
 }
 
 private func deviceTimestamp(_ value: String) throws -> Int64 {
+    try Int64(deviceDate(value).timeIntervalSince1970)
+}
+
+private func deviceDate(_ value: String) throws -> Date {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     var date = formatter.date(from: value)
@@ -787,5 +841,5 @@ private func deviceTimestamp(_ value: String) throws -> Int64 {
           date.timeIntervalSince1970 < Double(Int64.max - DeviceLimits.attemptLifetime) else {
         throw deviceError("device_storage_corrupt")
     }
-    return Int64(date.timeIntervalSince1970)
+    return date
 }
