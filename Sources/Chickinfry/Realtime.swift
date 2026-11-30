@@ -120,7 +120,11 @@ struct RealtimeRenewal: Sendable {
     #endif
 }
 
-private actor SubscriptionState {
+typealias RealtimeConnect = @Sendable (
+    URL, @Sendable (RealtimeSocket) async -> Bool, @escaping @Sendable (String) async -> Bool
+) async throws -> Void
+
+actor SubscriptionState {
     private struct Connection {
         let id: UUID
         let socket: RealtimeSocket
@@ -143,6 +147,7 @@ private actor SubscriptionState {
     private let channel: String
     private let onGap: (@Sendable (RealtimeGap) async throws -> Void)?
     private let probe: RealtimeProbe?
+    private let connect: RealtimeConnect
     private let subscription = UUID().uuidString.lowercased()
     private var ready: CheckedContinuation<Void, any Error>?
     private var demand: CheckedContinuation<RealtimeEvent?, any Error>?
@@ -162,8 +167,10 @@ private actor SubscriptionState {
     private var connections = 0
     private var backoff = 500
 
-    init(transport: any Transport, channel: String, options: SubscribeOptions, probe: RealtimeProbe?) {
+    init(transport: any Transport, channel: String, options: SubscribeOptions, probe: RealtimeProbe?,
+         connect: @escaping RealtimeConnect = withRealtimeSocket) {
         self.transport = transport
+        self.connect = connect
         self.channel = channel
         self.onGap = options.onGap
         self.probe = probe
@@ -357,6 +364,9 @@ private actor SubscriptionState {
                     guard active, current?.id == id else { return }
                 }
                 current?.prepared = true
+                // A written subscribe or unconfirmed ready does not prove the server accepted this
+                // connection; resetting earlier turns a close-only loop into fixed 500 ms reconnects.
+                backoff = 500
                 firstReady = true
                 deadline?.cancel()
                 deadline = nil
@@ -412,9 +422,9 @@ private actor SubscriptionState {
                 }
                 let id = UUID()
                 do {
-                    try await withRealtimeSocket(address, opened: { socket in
+                    try await connect(address, { socket in
                         await self.opened(socket, id: id)
-                    }, received: { text in
+                    }, { text in
                         await self.received(text, id: id)
                     })
                 } catch let error as ClientError where error.code == "internal" {
@@ -448,9 +458,7 @@ private actor SubscriptionState {
         let sent = try? await CallDeadline(timeout: 10).wait {
             await self.send(on: connection, type: "subscribe", fields: ["cursor": cursor, "subscription": self.subscription])
         }
-        guard sent == true else { return false }
-        backoff = 500
-        return true
+        return sent == true
     }
 
     private func received(_ text: String, id: UUID) async -> Bool {
