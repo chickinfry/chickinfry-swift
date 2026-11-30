@@ -12,6 +12,13 @@ public struct AuthSession: Codable, Equatable, Sendable {
 
     public let id: String
     public let user: User
+    public let authenticatedAt: String?
+
+    init(id: String, user: User, authenticatedAt: String? = nil) {
+        self.id = id
+        self.user = user
+        self.authenticatedAt = authenticatedAt
+    }
 }
 
 public struct AuthenticatedContext<SessionValue: Sendable>: Sendable {
@@ -44,14 +51,22 @@ struct RequestAuth: Sendable {
         switch members[session].value {
         case .null:
             self.session = nil
-        case .object(let fields, let keys) where fields.count == 2:
-            guard let id = keys[Array("id".utf8)], case .string(let sessionID) = fields[id].value, !sessionID.isEmpty,
-                  let user = keys[Array("user".utf8)], case .object(let fields, let keys) = fields[user].value,
-                  fields.count == 2,
-                  let id = keys[Array("id".utf8)], case .string(let userID) = fields[id].value, !userID.isEmpty,
-                  let email = keys[Array("email".utf8)], case .string(let address) = fields[email].value, !address.isEmpty
+        case .object(let fields, let keys):
+            let authenticationTime = keys[Array("authenticatedAt".utf8)]
+            guard fields.count == (authenticationTime == nil ? 2 : 3),
+                  let id = keys[Array("id".utf8)], case .string(let sessionID) = fields[id].value, !sessionID.isEmpty,
+                  let user = keys[Array("user".utf8)], case .object(let userFields, let userKeys) = fields[user].value,
+                  userFields.count == 2,
+                  let userIDIndex = userKeys[Array("id".utf8)], case .string(let userID) = userFields[userIDIndex].value, !userID.isEmpty,
+                  let email = userKeys[Array("email".utf8)], case .string(let address) = userFields[email].value, !address.isEmpty
             else { throw HostFailure.invalidFrame }
-            self.session = AuthSession(id: sessionID, user: .init(id: userID, email: address))
+            let authenticatedAt: String?
+            switch authenticationTime.map({ fields[$0].value }) {
+            case nil, .some(.null): authenticatedAt = nil
+            case .some(.string(let value)) where !value.isEmpty: authenticatedAt = value
+            default: throw HostFailure.invalidFrame
+            }
+            self.session = AuthSession(id: sessionID, user: .init(id: userID, email: address), authenticatedAt: authenticatedAt)
         default:
             throw HostFailure.invalidFrame
         }

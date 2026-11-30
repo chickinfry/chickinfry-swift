@@ -483,10 +483,16 @@ private func authenticatedRequest(
     #expect(anonymous.status == 401)
     #expect(anonymous.body == Data(#"{"error":"unauthenticated"}"#.utf8))
     let verified = await authenticatedRequest(application, operation: "protected", auth:
-        #"{"version":1,"session":{"id":"sid","user":{"id":"uid","email":"user@example.test"}}}"#)
+        #"{"version":1,"session":{"id":"sid","user":{"id":"uid","email":"user@example.test"},"authenticatedAt":"2026-11-29T10:00:00.000Z"}}"#)
     #expect(verified.status == 200)
     let session = try JSONDecoder().decode(AuthSession.self, from: verified.body)
-    #expect(session == AuthSession(id: "sid", user: .init(id: "uid", email: "user@example.test")))
+    #expect(session == AuthSession(id: "sid", user: .init(id: "uid", email: "user@example.test"),
+        authenticatedAt: "2026-11-29T10:00:00.000Z"))
+
+    let unknownTime = await authenticatedRequest(application, operation: "protected", auth:
+        #"{"version":1,"session":{"id":"sid","user":{"id":"uid","email":"user@example.test"},"authenticatedAt":null}}"#)
+    #expect(unknownTime.status == 200)
+    #expect(try JSONDecoder().decode(AuthSession.self, from: unknownTime.body).authenticatedAt == nil)
 }
 
 @Test func publicOperationUsesNullableSessionAndFilteredHeaders() async throws {
