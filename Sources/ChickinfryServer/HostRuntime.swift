@@ -75,6 +75,7 @@ actor HostRuntime {
         let invocation: Int32
         let operation: String
         let continuation: CheckedContinuation<Data, any Error>?
+        let requestedCapabilities: Bool
         var transmission: CommitTransmission = .unobserved
         var responseComplete = false
     }
@@ -126,10 +127,11 @@ actor HostRuntime {
                 do {
                     try Task.checkCancellation()
                     guard let request = requests[invocation], request.state.phase == .running else { throw CancellationError() }
-                    let (frame, operation) = try HostFrame.request(channel, bytes: bytes, rid: request.rid)
+                    let (frame, operation, requestedCapabilities) = try HostFrame.request(channel, bytes: bytes, rid: request.rid)
                     let call = try allocateCall()
                     if channel == .database { try transition(invocation, operation: operation, frame: bytes) }
-                    pending[call] = Pending(invocation: invocation, operation: operation, continuation: continuation)
+                    pending[call] = Pending(invocation: invocation, operation: operation, continuation: continuation,
+                                            requestedCapabilities: requestedCapabilities)
                     send(HostCall(id: call, channel: channel, bytes: frame))
                 } catch { continuation.resume(throwing: error) }
             }
@@ -178,11 +180,12 @@ actor HostRuntime {
         }
         do {
             guard succeeded else { throw HostFailure.transport }
-            let frame = try HostFrame.response(value.operation, bytes: bytes)
+            let frame = try HostFrame.response(value.operation, bytes: bytes, requestedCapabilities: value.requestedCapabilities)
             let code: String?
             if case .string(let error) = frame["error"] { code = error } else { code = nil }
             switch value.operation {
-            case "begin": request.state.transaction = code == nil ? .active(frame["lease"]!.handle!) : .discarded
+            // An explicit invalid_host_call opened nothing, so the guest may retry begin without capabilities.
+            case "begin": request.state.transaction = code == nil ? .active(frame["lease"]!.handle!) : code == "invalid_host_call" ? .idle : .discarded
             case "commit":
                 request.state.transaction = code == "commit_unknown" ? .commitUnknown : code == nil ? .committed : .discarded
                 request.state.outcomeUnknown = code == "commit_unknown"
@@ -271,7 +274,7 @@ actor HostRuntime {
         request.finish = call
         request.cancellingFinish = cancel
         requests[invocation] = request
-        pending[call] = Pending(invocation: invocation, operation: "finish", continuation: nil)
+        pending[call] = Pending(invocation: invocation, operation: "finish", continuation: nil, requestedCapabilities: false)
         send(HostCall(id: call, channel: .finish, bytes: frame))
     }
 

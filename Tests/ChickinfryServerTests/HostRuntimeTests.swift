@@ -385,7 +385,7 @@ func crossChannelCommitErrorPreservesUncertainty(_ code: String) async throws {
         ("1e-300", .number(1e-300)), ("5e-324", .number(Double.leastNonzeroMagnitude))
     ] {
         #expect(try HostFrame.response("query", bytes: bytes("{\"rows\":[{\"value\":\(number)}]}"))["rows"] == .array([.object(["value": expected])]))
-        let (request, _) = try HostFrame.request(.database, bytes: bytes("{\"op\":\"query\",\"sql\":\"SELECT $1\",\"params\":[\(number)]}"), rid: 1)
+        let (request, _, _) = try HostFrame.request(.database, bytes: bytes("{\"op\":\"query\",\"sql\":\"SELECT $1\",\"params\":[\(number)]}"), rid: 1)
         #expect(try HostFrame.decode(request)["params"] == .array([expected]))
     }
     for (operation, code) in [
@@ -565,6 +565,113 @@ func crossChannelCommitErrorPreservesUncertainty(_ code: String) async throws {
     #expect(finish.channel == .finish)
     await h.reply(finish)
     #expect(await results.next()?.status == 200)
+}
+
+private struct CountedRow: Decodable, Sendable { let id: String; let count: Int? }
+private let countedColumns = [
+    _DatabaseColumn("id", kind: "id", nullable: false, optional: false),
+    _DatabaseColumn("count", kind: "integer", nullable: true, optional: true)
+]
+private let firstID = "00000000-0000-0000-0000-000000000001"
+private let secondID = "00000000-0000-0000-0000-000000000002"
+
+@Test func generatedRepositoryCountsExactlyAndInsertsRowsInOneStatement() async throws {
+    let h = Harness()
+    var calls = h.calls.makeAsyncIterator()
+    var results = h.results.makeAsyncIterator()
+    try await h.runtime.start(1, rid: 23) {
+        var context = Context(request: .init(method: "POST", path: "/records", headers: [:]))
+        context.databaseHost = HostRequest.current
+        let repository = _Repository<CountedRow>(_DatabaseConnection(context), table: "records", primaryKey: ["id"], columns: countedColumns)
+        try await repository.insertMany([])
+        await #expect(throws: DatabaseError.self) {
+            try await repository.insertMany(Array(repeating: ["id": .string(firstID), "count": .integer(1)], count: 32_768))
+        }
+        await #expect(throws: DatabaseError.self) { try await repository.insertMany([["count": .integer(1)]]) }
+        try await repository.insertMany([["id": .string(firstID)], ["id": .string(secondID), "count": .null]])
+        #expect(try await repository.count(where: Field<Int>("records", "count").gt(1)) == 9_007_199_254_740_991)
+        await #expect(throws: DatabaseError.self) { _ = try await repository.count() }
+        await #expect(throws: DatabaseError.self) { _ = try await repository.findById(["id": .string(firstID)], lock: .share) }
+        await #expect(throws: DatabaseError.self) { _ = try await repository.findMany(FindMany(lock: .share)) }
+        return ok
+    }
+    let insert = try #require(await calls.next())
+    #expect(try HostFrame.decode(insert.bytes) == ["rid": .integer(23), "op": .string("query"),
+        "sql": .string(#"INSERT INTO "records" ("id", "count") VALUES ($1, DEFAULT), ($2, $3)"#),
+        "params": .array([.string(firstID), .string(secondID), .null])])
+    await h.reply(insert, #"{"rows":[]}"#)
+    let count = try #require(await calls.next())
+    #expect(try HostFrame.decode(count.bytes)["sql"] == .string(#"SELECT count(*)::text AS count FROM "records" WHERE "count" > $1"#))
+    await h.reply(count, #"{"rows":[{"count":"9007199254740991"}]}"#)
+    let inexact = try #require(await calls.next())
+    await h.reply(inexact, #"{"rows":[{"count":"9007199254740992"}]}"#)
+    let finish = try #require(await calls.next())
+    #expect(finish.channel == .finish)
+    await h.reply(finish)
+    #expect(await results.next()?.status == 200)
+}
+
+@Test func shareLockedReadsRequireAHostThatAdvertisesThemOnBegin() async throws {
+    let h = Harness()
+    var calls = h.calls.makeAsyncIterator()
+    var results = h.results.makeAsyncIterator()
+    try await h.runtime.start(1, rid: 24) {
+        var context = Context(request: .init(method: "POST", path: "/records", headers: [:]))
+        context.databaseHost = HostRequest.current
+        let connection = _DatabaseConnection(context)
+        try await connection.transaction { transaction in
+            let repository = _Repository<CountedRow>(transaction, table: "records", primaryKey: ["id"], columns: countedColumns)
+            let row = try await repository.findById(["id": .string(firstID)], lock: .share)
+            #expect(row == nil)
+        }
+        try await connection.transaction { transaction in
+            let repository = _Repository<CountedRow>(transaction, table: "records", primaryKey: ["id"], columns: countedColumns)
+            await #expect(throws: DatabaseError.self) { _ = try await repository.findMany(FindMany(lock: .share)) }
+        }
+        return ok
+    }
+    let begin = try #require(await calls.next())
+    #expect(try HostFrame.decode(begin.bytes) == ["rid": .integer(24), "op": .string("begin"), "includeCapabilities": .bool(true)])
+    await h.reply(begin, #"{"lease":5,"supportsShareLock":true}"#)
+    let read = try #require(await calls.next())
+    #expect(try HostFrame.decode(read.bytes)["sql"] == .string(#"SELECT "id", "count" FROM "records" WHERE "id" = $1 LIMIT 1 FOR SHARE"#))
+    await h.reply(read, #"{"rows":[]}"#)
+    await h.reply(try #require(await calls.next()))
+    // A strict legacy host rejects the capability field; the original begin is sent once and grants no lock support.
+    await h.reply(try #require(await calls.next()), #"{"error":"invalid_host_call"}"#)
+    let legacy = try #require(await calls.next())
+    #expect(try HostFrame.decode(legacy.bytes) == ["rid": .integer(24), "op": .string("begin")])
+    await h.reply(legacy, #"{"lease":6}"#)
+    let commit = try #require(await calls.next())
+    #expect(try HostFrame.decode(commit.bytes) == ["rid": .integer(24), "op": .string("commit"), "lease": .integer(6)])
+    await h.reply(commit)
+    let finish = try #require(await calls.next())
+    #expect(finish.channel == .finish)
+    await h.reply(finish)
+    #expect(await results.next()?.status == 200)
+}
+
+@Test func legacyBeginRejectsUnrequestedCapabilities() async throws {
+    let h = Harness()
+    var calls = h.calls.makeAsyncIterator()
+    var results = h.results.makeAsyncIterator()
+    try await h.runtime.start(1, rid: 24) {
+        var context = Context(request: .init(method: "POST", path: "/records", headers: [:]))
+        context.databaseHost = HostRequest.current
+        _ = try await _DatabaseConnection(context).transaction { _ in
+            Issue.record("An invalid begin reply must not start transaction work")
+        }
+        return ok
+    }
+    await h.reply(try #require(await calls.next()), #"{"error":"invalid_host_call"}"#)
+    let legacy = try #require(await calls.next())
+    #expect(try HostFrame.decode(legacy.bytes) == ["rid": .integer(24), "op": .string("begin")])
+    await h.reply(legacy, #"{"lease":6,"supportsShareLock":false}"#)
+    let finish = try #require(await calls.next())
+    try #require(finish.channel == .finish)
+    #expect(try HostFrame.decode(finish.bytes)["cancel"] == .bool(true))
+    await h.reply(finish)
+    #expect(await results.next()?.status == 500)
 }
 
 @Test(arguments: [

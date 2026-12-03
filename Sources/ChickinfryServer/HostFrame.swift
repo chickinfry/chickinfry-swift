@@ -116,7 +116,7 @@ enum HostFrame {
 
     static func encode(_ frame: [String: HostValue]) throws -> Data { try JSONEncoder().encode(frame) }
 
-    static func request(_ channel: HostChannel, bytes: Data, rid: UInt64) throws -> (Data, String) {
+    static func request(_ channel: HostChannel, bytes: Data, rid: UInt64) throws -> (Data, String, Bool) {
         var frame = try decode(bytes)
         let operation: String
         let fields: Set<String>
@@ -126,7 +126,7 @@ enum HostFrame {
             operation = op
             switch op {
             case "query": fields = ["op", "sql", "params"]
-            case "begin": fields = ["op"]
+            case "begin": fields = frame["includeCapabilities"] == .bool(true) ? ["op", "includeCapabilities"] : ["op"]
             case "exec": fields = ["op", "lease", "sql", "params"]
             case "commit", "rollback": fields = ["op", "lease"]
             default: throw HostFailure.invalidFrame
@@ -162,10 +162,10 @@ enum HostFrame {
         }
         guard Set(frame.keys) == fields else { throw HostFailure.invalidFrame }
         frame["rid"] = .integer(Int64(rid))
-        return (try encode(frame), operation)
+        return (try encode(frame), operation, fields.contains("includeCapabilities"))
     }
 
-    static func response(_ operation: String, bytes: Data) throws -> [String: HostValue] {
+    static func response(_ operation: String, bytes: Data, requestedCapabilities: Bool = false) throws -> [String: HostValue] {
         let frame = try decode(bytes)
         if let error = frame["error"] {
             guard frame.count == 1, case .string(let code) = error else { throw HostFailure.invalidFrame }
@@ -187,7 +187,10 @@ enum HostFrame {
             guard frame.count == 1, case .array(let rows) = frame["rows"],
                   rows.allSatisfy({ if case .object = $0 { true } else { false } }) else { throw HostFailure.invalidFrame }
         case "begin":
-            guard frame.count == 1, frame["lease"]?.handle != nil else { throw HostFailure.invalidFrame }
+            // Hosts add supportsShareLock only when begin requested capabilities.
+            guard frame["lease"]?.handle != nil, frame.count == 1 || (requestedCapabilities && frame.count == 2 && {
+                if case .bool = frame["supportsShareLock"] { true } else { false }
+            }()) else { throw HostFailure.invalidFrame }
         case "env", "get":
             guard frame.count == 1, let value = frame["value"], value == .null || { if case .string = value { true } else { false } }() else {
                 throw HostFailure.invalidFrame

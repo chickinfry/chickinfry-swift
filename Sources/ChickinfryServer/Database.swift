@@ -38,17 +38,25 @@ public struct Order: Sendable {
     let descending: Bool
 }
 
+/// A row lock that a read holds until its transaction ends.
+public enum RowLock: Sendable {
+    /// PostgreSQL `FOR SHARE`: other shared reads proceed, conflicting updates and deletes wait.
+    case share
+}
+
 public struct FindMany: Sendable {
     public let `where`: Filter?
     public let orderBy: [Order]
     public let limit: Int?
     public let offset: Int?
+    public let lock: RowLock?
 
-    public init(where predicate: Filter? = nil, orderBy: [Order] = [], limit: Int? = nil, offset: Int? = nil) {
+    public init(where predicate: Filter? = nil, orderBy: [Order] = [], limit: Int? = nil, offset: Int? = nil, lock: RowLock? = nil) {
         self.where = predicate
         self.orderBy = orderBy
         self.limit = limit
         self.offset = offset
+        self.lock = lock
     }
 }
 
@@ -179,16 +187,20 @@ private func databaseTimestamp(_ text: String) throws -> String {
 @_spi(Generated) public actor _DatabaseConnection {
     private let host: HostRequest?
     private let lease: UInt64?
+    // True only on a transaction whose host begin reply advertised PostgreSQL row locks.
+    nonisolated let supportsShareLock: Bool
     private var open = true
 
     public init(_ context: Context) {
         self.host = context.databaseHost
         self.lease = nil
+        self.supportsShareLock = false
     }
 
-    private init(host: HostRequest, lease: UInt64) {
+    private init(host: HostRequest, lease: UInt64, supportsShareLock: Bool) {
         self.host = host
         self.lease = lease
+        self.supportsShareLock = supportsShareLock
     }
 
     private func perform(_ frame: [String: HostValue]) async throws -> [String: HostValue] {
@@ -214,9 +226,14 @@ private func databaseTimestamp(_ text: String) throws -> String {
     public func transaction<Value: Sendable>(_ work: @Sendable (_DatabaseConnection) async throws -> Value) async throws -> Value {
         guard open, lease == nil else { throw DatabaseError("invalid_host_call") }
         guard let host else { throw DatabaseError("database_failed") }
-        let begun = try await perform(["op": .string("begin")])
+        let begun: [String: HostValue]
+        do { begun = try await perform(["op": .string("begin"), "includeCapabilities": .bool(true)]) }
+        catch let error as DatabaseError where error.code == "invalid_host_call" {
+            // Hosts that predate capability replies reject the field explicitly; other failures may have begun.
+            begun = try await perform(["op": .string("begin")])
+        }
         guard let handle = begun["lease"]?.handle else { throw DatabaseError("database_failed") }
-        let connection = _DatabaseConnection(host: host, lease: handle)
+        let connection = _DatabaseConnection(host: host, lease: handle, supportsShareLock: begun["supportsShareLock"] == .bool(true))
         let result: Value
         do {
             result = try await work(connection)
@@ -307,6 +324,14 @@ private func databaseTimestamp(_ text: String) throws -> String {
         return try primaryKey.map { try quote($0) + " = " + parameter(key[$0]!, &parameters) }.joined(separator: " AND ")
     }
 
+    private func locking(_ lock: RowLock?) throws -> String {
+        guard let lock else { return "" }
+        guard connection.supportsShareLock else { throw DatabaseError("invalid_input") }
+        switch lock {
+        case .share: return " FOR SHARE"
+        }
+    }
+
     private func query(_ sql: String, _ parameters: [HostValue]) async throws -> [Row] {
         let rows = try await connection.query(sql, parameters)
         return try rows.map { raw in
@@ -342,10 +367,36 @@ private func databaseTimestamp(_ text: String) throws -> String {
         return row
     }
 
-    public func findById(_ key: [String: HostValue]) async throws -> Row? {
+    /// Inserts all rows in one statement without returning them; an empty list performs no database call.
+    public func insertMany(_ rows: [[String: HostValue]]) async throws {
+        if rows.isEmpty { return }
+        var parameters: [HostValue] = []
+        let tuples = try rows.map { values in
+            try validate(values, insert: true)
+            return "(" + columns.map { column in values[column.name].map { value in parameter(value, &parameters) } ?? "DEFAULT" }.joined(separator: ", ") + ")"
+        }
+        // PostgreSQL's wire protocol binds at most 65535 values per statement.
+        guard parameters.count <= 65535 else { throw DatabaseError("invalid_input") }
+        let sql = try "INSERT INTO " + quote(name) + " (" + columns.map { try quote($0.name) }.joined(separator: ", ") + ") VALUES "
+        _ = try await connection.query(sql + tuples.joined(separator: ", "), parameters)
+    }
+
+    /// Counts rows matching the filter, or all rows; the result is exact from 0 through 2^53 - 1.
+    public func count(where predicate: Filter? = nil) async throws -> Int64 {
+        var parameters: [HostValue] = []
+        var sql = try "SELECT count(*)::text AS count FROM " + quote(name)
+        if let predicate { sql += " WHERE " + (try self.predicate(predicate.expression, &parameters)) }
+        let rows = try await connection.query(sql, parameters)
+        guard rows.count == 1, rows[0].count == 1, case .string(let text)? = rows[0]["count"],
+              (1...16).contains(text.utf8.count), text.utf8.allSatisfy({ (48...57).contains($0) }),
+              let count = Int64(text), count <= 9_007_199_254_740_991 else { throw DatabaseError("database_failed") }
+        return count
+    }
+
+    public func findById(_ key: [String: HostValue], lock: RowLock? = nil) async throws -> Row? {
         var parameters: [HostValue] = []
         let condition = try keyPredicate(key, &parameters)
-        return try await query("SELECT " + projection + " FROM " + quote(name) + " WHERE " + condition + " LIMIT 1", parameters).first
+        return try await query("SELECT " + projection + " FROM " + quote(name) + " WHERE " + condition + " LIMIT 1" + locking(lock), parameters).first
     }
 
     public func findMany(_ options: FindMany = FindMany()) async throws -> [Row] {
@@ -365,7 +416,7 @@ private func databaseTimestamp(_ text: String) throws -> String {
                 sql += name + parameter(.integer(Int64(value)), &parameters)
             }
         }
-        return try await query(sql, parameters)
+        return try await query(sql + locking(options.lock), parameters)
     }
 
     public func update(_ key: [String: HostValue], _ patch: [String: HostValue]) async throws -> Row {
