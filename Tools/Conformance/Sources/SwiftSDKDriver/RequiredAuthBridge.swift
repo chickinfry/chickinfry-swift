@@ -27,6 +27,14 @@ struct RequiredAuthBridge: Sendable {
             let result = try await client.auth.signin(.init(email: input.text("email"), password: input.text("password")))
             return session(result.accessToken, result.refreshToken, result.expiresAt, result.refreshExpiresAt,
                            result.userId, result.sessionId, result.emailVerified)
+        case "auth.session":
+            let result = try await client.auth.session(.init())
+            return ["id": .string(result.id), "email": .string(result.email),
+                    "session_id": .string(result.sessionId), "expires_at": .string(result.expiresAt),
+                    "email_verified": .bool(result.emailVerified)]
+        case "auth.logout":
+            let result = try await client.auth.logout(.init())
+            return ["status": .string(result.status)]
         default: throw ProtocolFailure.unimplemented
         }
     }

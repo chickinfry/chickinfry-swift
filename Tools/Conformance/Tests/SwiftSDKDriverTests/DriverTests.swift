@@ -478,6 +478,34 @@ private func randomSessionToken() -> String {
     #expect(peer.connectionCount == 2)
 }
 
+@Test func requiredAuthBridgePreservesVerifiedSessionAndLogout() async throws {
+    let session: [String: JSON] = [
+        "id": .string("00000000-0000-4000-8000-000000000003"),
+        "email": .string("person@example.test"),
+        "session_id": .string("00000000-0000-4000-8000-000000000004"),
+        "expires_at": .string("2099-01-02T00:00:00Z"),
+        "email_verified": .bool(true),
+    ]
+    let encoder = JSONEncoder()
+    let peer = try TestPeer(responses: [
+        (200, encoder.encode(JSON.object(session))),
+        (200, encoder.encode(["status": "ok"])),
+        (401, encoder.encode(["error": "invalid_token"])),
+    ], chunkSize: 4096)
+    let origin = try await peer.start()
+    defer { peer.stop() }
+    let bridge = RequiredAuthBridge(try HTTPTransport(origin: origin).withBearer(randomSessionToken()))
+    #expect(try await bridge.call("auth.session", input: .object([:])) == session)
+    #expect(try await bridge.call("auth.logout", input: .object([:])) == ["status": .string("ok")])
+    do {
+        _ = try await bridge.call("auth.session", input: .object([:]))
+        Issue.record("The SDK accepted a rejected session")
+    } catch let error as OperationError {
+        #expect(error.code == "invalid_token")
+        #expect(error.status == 401)
+    }
+}
+
 @Test func knownReturnedCredentialsUseReferencesWithoutExplicitOutputRefs() async throws {
     let access = randomSessionToken()
     let refresh = randomSessionToken()
