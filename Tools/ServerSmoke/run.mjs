@@ -138,7 +138,8 @@ async function call(mode, value, options = {}) {
   const host = ["db", "env", "transaction", "cancel"].includes(mode);
   const rid = host ? 2 ** 32 + id : undefined;
   if (host) resources.set(rid, { pending: new Set(), ports: 0, stopping: false, calls: 0 });
-  const metadata = encoder.encode(JSON.stringify({ operation: "probe.run", context: { method: "POST", uri: "http://127.0.0.1/probe.run", headers: {} }, rid, deadlineMilliseconds: options.deadlineMilliseconds }));
+  const context = { request: { method: "POST", path: "/probe.run", headers: {} } };
+  const metadata = encoder.encode(JSON.stringify({ operation: "probe.run", context, rid, deadlineMilliseconds: options.deadlineMilliseconds }));
   const body = options.body instanceof Uint8Array ? options.body : encoder.encode(options.body ?? JSON.stringify({ mode, value }));
   const response = await wait(id, () => {
     const frame = instance.exports.chik_allocate(metadata.length);
@@ -149,7 +150,7 @@ async function call(mode, value, options = {}) {
       if (options.cancel) instance.exports.chik_cancel(id);
     } finally { instance.exports.chik_deallocate(frame); instance.exports.chik_deallocate(input); }
   });
-  assert.equal(response.status, options.status ?? 200);
+  assert.equal(response.status, options.status ?? 200, `${mode} (${value}): ${new TextDecoder().decode(response.body)}`);
   if (response.status !== 200) {
     assert.deepEqual(JSON.parse(new TextDecoder().decode(response.body)), { error: options.error ?? "operation_failed" });
     return;
