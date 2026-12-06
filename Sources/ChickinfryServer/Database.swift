@@ -147,7 +147,7 @@ private func databaseDate(_ bytes: [UInt8]) throws -> (Int, Int, Int) {
     return (year, month, day)
 }
 
-private func databaseTimestamp(_ text: String) throws -> String {
+func databaseTimestamp(_ text: String) throws -> String {
     let bytes = Array(text.utf8)
     guard bytes.count >= 20, [32, 84].contains(bytes[10]), bytes[13] == 58, bytes[16] == 58 else { throw DatabaseError("invalid_input") }
     var (year, month, day) = try databaseDate(Array(bytes.prefix(10)))
@@ -197,7 +197,7 @@ private func databaseTimestamp(_ text: String) throws -> String {
         self.supportsShareLock = false
     }
 
-    private init(host: HostRequest, lease: UInt64, supportsShareLock: Bool) {
+    init(host: HostRequest, lease: UInt64, supportsShareLock: Bool) {
         self.host = host
         self.lease = lease
         self.supportsShareLock = supportsShareLock
@@ -221,7 +221,7 @@ private func databaseTimestamp(_ text: String) throws -> String {
         }
     }
 
-    private func close() { open = false }
+    func close() { open = false }
 
     public func transaction<Value: Sendable>(_ work: @Sendable (_DatabaseConnection) async throws -> Value) async throws -> Value {
         guard open, lease == nil else { throw DatabaseError("invalid_host_call") }

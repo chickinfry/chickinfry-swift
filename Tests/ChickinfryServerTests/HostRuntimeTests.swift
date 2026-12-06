@@ -690,3 +690,146 @@ func generatedTimestampRejectsInvalidCalendarValues(_ value: String) throws {
     let column = _DatabaseColumn("stamp", kind: "timestamp", nullable: false, optional: false)
     #expect(throws: DatabaseError.self) { try column.normalized(.string(value)) }
 }
+
+@Test func signupHookUsesOnlyItsBorrowedTransaction() async throws {
+    let h = Harness()
+    var calls = h.calls.makeAsyncIterator()
+    var results = h.results.makeAsyncIterator()
+    let query = bytes(#"{"op":"exec","lease":7,"sql":"insert into records","params":[]}"#)
+    try await h.runtime.start(1, rid: 20, access: .authHook(lease: 7)) {
+        let host = try #require(HostRequest.current)
+        for frame in [
+            #"{"op":"begin"}"#,
+            #"{"op":"commit","lease":7}"#,
+            #"{"op":"rollback","lease":7}"#,
+            #"{"op":"query","sql":"select id","params":[]}"#,
+            #"{"op":"exec","lease":8,"sql":"select id","params":[]}"#,
+        ] {
+            await #expect(throws: HostFailure.self) {
+                _ = try await host.database(bytes(frame))
+            }
+        }
+        _ = try await host.database(query)
+        return ok
+    }
+    let write = try #require(await calls.next())
+    #expect(write.channel == .database)
+    #expect(try HostFrame.decode(write.bytes)["lease"] == .integer(7))
+    #expect(try HostFrame.decode(write.bytes)["rid"] == .integer(20))
+    await h.reply(write, #"{"rows":[]}"#)
+    #expect(await results.next()?.status == 200)
+
+    try await h.runtime.start(2, rid: 21, access: .authHook(lease: nil)) {
+        let host = try #require(HostRequest.current)
+        await #expect(throws: HostFailure.self) {
+            _ = try await host.database(query)
+        }
+        return ok
+    }
+    #expect(await results.next()?.status == 200)
+}
+
+@Test func signupHookDispatchKeepsTheDatabaseOnTheBorrowedLease() async throws {
+    let h = Harness()
+    var calls = h.calls.makeAsyncIterator()
+    var results = h.results.makeAsyncIterator()
+    let connection = AsyncStream<_DatabaseConnection>.makeStream()
+    let options = ApplicationOptions(authHooks: AuthHooks(userCreating: { context, user in
+        connection.continuation.yield(context._database)
+        #expect(user.id == "member")
+        #expect(user.email == "member@example.test")
+        #expect(user.createdAt == "2026-11-20T00:00:00.000000Z")
+        _ = try await context._database.query("insert into records", [])
+        throw HostFailure.invalidFrame
+    }))
+    let metadata = bytes(#"{"version":1,"hook":"userCreating","user":{"id":"member","email":"member@example.test","createdAt":"2026-11-20T00:00:00.000000Z"}}"#)
+    let frame = try AuthHookFrame(metadata)
+    try await h.runtime.start(1, rid: 40, access: .authHook(lease: 9)) {
+        await options.invokeHook(frame, lease: 9)
+    }
+    let write = try #require(await calls.next())
+    #expect(try HostFrame.decode(write.bytes) == [
+        "rid": .integer(40), "op": .string("exec"), "lease": .integer(9),
+        "sql": .string("insert into records"), "params": .array([]),
+    ])
+    await h.reply(write, #"{"rows":[]}"#)
+    #expect(await results.next()?.status == 500)
+    var retained = connection.stream.makeAsyncIterator()
+    let escaped = try #require(await retained.next())
+    await #expect(throws: DatabaseError.self) {
+        _ = try await escaped.query("select id", [])
+    }
+}
+
+@Test(arguments: [
+    #"{"version":1,"hook":"userCreating","user":{"id":"a","email":"a@example.test","createdAt":"invalid"}}"#,
+    #"{"version":1,"hook":"userCreating","user":{"id":"a","email":"a@example.test","createdAt":"2026-11-20T00:00:00.000Z"},}"#,
+])
+func signupHookRejectsMalformedMetadata(_ payload: String) {
+    #expect(throws: HostFailure.self) { _ = try AuthHookFrame(bytes(payload)) }
+}
+
+@Test func signupHookRejectsAnotherActiveRequestAndCancelsWithoutHostFinish() async throws {
+    let h = Harness()
+    let owner = AsyncStream<HostRequest>.makeStream()
+    let paused = UncooperativeGate()
+    var results = h.results.makeAsyncIterator()
+    try await h.runtime.start(1, rid: 30, access: .authHook(lease: 7)) {
+        owner.continuation.yield(try #require(HostRequest.current))
+        await paused.wait()
+        return ok
+    }
+    var requests = owner.stream.makeAsyncIterator()
+    let captured = try #require(await requests.next())
+    try await h.runtime.start(2, rid: 31, access: .authHook(lease: 8)) {
+        await #expect(throws: HostFailure.self) {
+            _ = try await captured.database(bytes(#"{"op":"exec","lease":7,"sql":"select id","params":[]}"#))
+        }
+        return ok
+    }
+    #expect(await results.next()?.status == 200)
+    await h.runtime.cancel(1)
+    #expect(await results.next()?.status == 500)
+    await paused.open()
+}
+
+@Test func signupHookCannotUseAnActiveOperationHost() async throws {
+    let h = Harness()
+    let owner = AsyncStream<HostRequest>.makeStream()
+    let paused = UncooperativeGate()
+    var results = h.results.makeAsyncIterator()
+    let transport = Task {
+        for await call in h.calls {
+            let response = switch call.channel {
+            case .database: #"{"rows":[]}"#
+            case .environment, .storage: #"{"value":null}"#
+            default: "{}"
+            }
+            await h.reply(call, response)
+        }
+    }
+    defer { transport.cancel() }
+    try await h.runtime.start(1, rid: 30) {
+        owner.continuation.yield(try #require(HostRequest.current))
+        await paused.wait()
+        return ok
+    }
+    var requests = owner.stream.makeAsyncIterator()
+    let captured = try #require(await requests.next())
+    try await h.runtime.start(2, rid: 31, access: .authHook(lease: 8)) {
+        let error = await #expect(throws: HostFailure.self) {
+            _ = try await captured.database(bytes(#"{"op":"query","sql":"insert into records","params":[]}"#))
+        }
+        #expect(error?.code == "invalid_host_call")
+        await #expect(throws: HostFailure.self) {
+            _ = try await captured.environment("REGION")
+        }
+        await #expect(throws: HostFailure.self) {
+            _ = try await captured.storage(["op": .string("get"), "name": .string("files"), "key": .string("item")])
+        }
+        return ok
+    }
+    #expect(await results.next()?.status == 200)
+    await paused.open()
+    #expect(await results.next()?.status == 200)
+}

@@ -63,7 +63,17 @@ public enum LogValue: Encodable, Sendable {
 }
 
 public struct ApplicationOptions: Sendable {
-    public init() {}
+    let authHooks: AuthHooks
+
+    public init() {
+        self.init(authHooks: AuthHooks())
+    }
+
+    // Preserve inference for existing references to ApplicationOptions.init.
+    @_disfavoredOverload
+    public init(authHooks: AuthHooks) {
+        self.authHooks = authHooks
+    }
 }
 
 public struct FieldError: Sendable {

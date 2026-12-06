@@ -5,7 +5,8 @@ import Foundation
 #endif
 
 @_spi(Generated) public struct HostRequest: Sendable {
-    @TaskLocal public static var current: HostRequest?
+    @TaskLocal fileprivate static var boundRequest: HostRequest?
+    public static var current: HostRequest? { boundRequest }
     private let runtime: HostRuntime
     private let invocation: Int32
     let rid: UInt64
@@ -14,6 +15,10 @@ import Foundation
         self.runtime = runtime
         self.invocation = invocation
         self.rid = rid
+    }
+
+    fileprivate func owns(_ runtime: HostRuntime, invocation: Int32) -> Bool {
+        self.runtime === runtime && self.invocation == invocation
     }
 
     public func database(_ frame: Data) async throws -> Data {
@@ -61,9 +66,15 @@ struct RequestSnapshot: Sendable, Equatable {
     var cleanupComplete = false
 }
 
+enum HostRequestAccess: Sendable {
+    case operation
+    case authHook(lease: UInt64?)
+}
+
 actor HostRuntime {
     private struct Request {
         let rid: UInt64
+        let access: HostRequestAccess
         var state = RequestSnapshot()
         var task: Task<Void, Never>?
         var deadline: Task<Void, Never>?
@@ -93,17 +104,18 @@ actor HostRuntime {
     }
 
     func start(_ invocation: Int32, rid: UInt64, deadlineNanoseconds: UInt64? = nil, cancelled: Bool = false,
+               access: HostRequestAccess = .operation,
                operation: @escaping @Sendable () async throws -> ServerResponse) throws {
         guard invocation > lastInvocation, rid > 0, rid <= 9_007_199_254_740_991,
               !requests.values.contains(where: { $0.rid == rid }) else { throw HostFailure.invalidFrame }
         lastInvocation = invocation
-        requests[invocation] = Request(rid: rid)
+        requests[invocation] = Request(rid: rid, access: access)
         let host = HostRequest(runtime: self, invocation: invocation, rid: rid)
         requests[invocation]?.task = Task {
             let response: ServerResponse
             do {
                 try Task.checkCancellation()
-                response = try await HostRequest.$current.withValue(host) { try await operation() }
+                response = try await HostRequest.$boundRequest.withValue(host) { try await operation() }
             }
             catch { response = .failure("operation_failed", status: 500) }
             taskCompleted(invocation, response: response)
@@ -122,6 +134,8 @@ actor HostRuntime {
 
     func perform(_ invocation: Int32, channel: HostChannel, bytes: Data) async throws -> Data {
         try Task.checkCancellation()
+        guard requests[invocation]?.state.phase == .running else { throw CancellationError() }
+        guard HostRequest.current?.owns(self, invocation: invocation) == true else { throw HostFailure.invalidFrame }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 do {
@@ -129,7 +143,17 @@ actor HostRuntime {
                     guard let request = requests[invocation], request.state.phase == .running else { throw CancellationError() }
                     let (frame, operation, requestedCapabilities) = try HostFrame.request(channel, bytes: bytes, rid: request.rid)
                     let call = try allocateCall()
-                    if channel == .database { try transition(invocation, operation: operation, frame: bytes) }
+                    switch request.access {
+                    case .operation:
+                        if channel == .database {
+                            try transition(invocation, operation: operation, frame: bytes)
+                        }
+                    case .authHook(let borrowed):
+                        guard channel == .database, operation == "exec", let borrowed,
+                              try HostFrame.decode(bytes)["lease"]?.handle == borrowed else {
+                            throw HostFailure.invalidFrame
+                        }
+                    }
                     pending[call] = Pending(invocation: invocation, operation: operation, continuation: continuation,
                                             requestedCapabilities: requestedCapabilities)
                     send(HostCall(id: call, channel: channel, bytes: frame))
@@ -223,6 +247,11 @@ actor HostRuntime {
         default: break
         }
         request.task?.cancel()
+        if case .authHook = request.access {
+            requests.removeValue(forKey: invocation)
+            settle(invocation, .failure("operation_failed", status: 500))
+            return
+        }
         requests[invocation] = request
         beginFinish(invocation, cancel: true)
     }
@@ -248,6 +277,16 @@ actor HostRuntime {
             value.continuation?.resume(throwing: CancellationError())
         }
         let hasPendingCalls = pending.values.contains(where: { $0.invocation == invocation })
+        if case .authHook = request.access {
+            if hasPendingCalls {
+                cancel(invocation)
+            } else {
+                request.deadline?.cancel()
+                requests.removeValue(forKey: invocation)
+                settle(invocation, response)
+            }
+            return
+        }
         request.response = request.state.phase == .stopping || hasPendingCalls ? .failure("operation_failed", status: 500) : response
         request.task = nil
         request.deadline?.cancel()
