@@ -5,9 +5,12 @@ struct PlainBridge: Sendable {
     let client: ChickinfryClientPlain.Client
     init(_ transport: HTTPTransport) { client = ChickinfryClientPlain.createClient(transport: transport) }
 
-    func realtime() throws -> RealtimeClient {
-        guard let owner = (client as Any) as? any RealtimeClientOwner else { throw ProtocolFailure.unimplemented }
-        return owner.realtime
+    func subscribe(options: SubscribeOptions) async throws -> RealtimeSubscription {
+#if CHICKINFRY_REALTIME_CONFORMANCE
+        try await client.probe.subscribe(.init(), options: options)
+#else
+        throw ProtocolFailure.unimplemented
+#endif
     }
 
     func call(_ operation: String, input: JSON) async throws -> [String: JSON] {

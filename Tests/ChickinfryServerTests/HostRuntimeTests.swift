@@ -56,6 +56,27 @@ private struct Harness: Sendable {
     }
 }
 
+@Test func emptyRealtimeChannelReturnsInvalidArgument() async throws {
+    struct Empty: Decodable {}
+    let application = Application(operations: [Operation("realtime.open", input: Empty.self) { context, _ in
+        try context._realtime().subscribe("")._grant()
+    }])
+    let h = Harness()
+    var calls = h.calls.makeAsyncIterator()
+    var results = h.results.makeAsyncIterator()
+    try await h.runtime.start(1, rid: 16) {
+        var context = Context(request: .init(method: "POST", path: "/realtime.open", headers: [:]))
+        context.databaseHost = HostRequest.current
+        return await application.handle("realtime.open", body: bytes("{}"), context: context)
+    }
+    let finish = try #require(await calls.next())
+    #expect(finish.channel == .finish)
+    await h.reply(finish)
+    let response = try #require(await results.next())
+    #expect(response.status == 400)
+    #expect(response.body == bytes(#"{"error":"invalid_argument"}"#))
+}
+
 @Test func contextLogFailureDoesNotStopRequest() async throws {
     let h = Harness()
     var calls = h.calls.makeAsyncIterator()

@@ -48,7 +48,7 @@ struct HostFailure: Error, Sendable {
     static let transport = HostFailure(code: "database_failed")
 }
 
-enum HostChannel: Int32, Sendable { case database = 0, environment = 1, log = 2, finish = 3, storage = 4 }
+enum HostChannel: Int32, Sendable { case database = 0, environment = 1, log = 2, finish = 3, storage = 4, realtime = 5 }
 
 enum HostFrame {
     static func decode(_ data: Data) throws -> [String: HostValue] {
@@ -158,6 +158,19 @@ enum HostFrame {
                 fields = ["op", "name", "key", "bytes", "contentType"]
             default: throw HostFailure.invalidFrame
             }
+        case .realtime:
+            guard case .string(let op) = frame["op"], case .object(let input) = frame["input"] else {
+                throw HostFailure.invalidFrame
+            }
+            switch op {
+            case "publish":
+                guard input.count == 2, case .string = input["channel"], input["payload"] != nil else { throw HostFailure.invalidFrame }
+            case "disconnect":
+                guard input.count == 1, case .string(let userId) = input["userId"], !userId.isEmpty else { throw HostFailure.invalidFrame }
+            default: throw HostFailure.invalidFrame
+            }
+            operation = op
+            fields = ["op", "input"]
         case .finish: throw HostFailure.invalidFrame
         }
         guard Set(frame.keys) == fields else { throw HostFailure.invalidFrame }
@@ -167,6 +180,15 @@ enum HostFrame {
 
     static func response(_ operation: String, bytes: Data, requestedCapabilities: Bool = false) throws -> [String: HostValue] {
         let frame = try decode(bytes)
+        if operation == "publish" || operation == "disconnect" {
+            if frame.isEmpty { return frame }
+            if case .string(let code) = frame["error"] {
+                if frame.count == 1, ["binding_unavailable", "invalid_host_call"].contains(code) { return frame }
+                if frame.count == 2, case .integer(let status) = frame["status"],
+                   Realtime.errorStatuses[code].map(Int64.init) == status { return frame }
+            }
+            throw HostFailure.invalidFrame
+        }
         if let error = frame["error"] {
             guard frame.count == 1, case .string(let code) = error else { throw HostFailure.invalidFrame }
             let allowed: Bool

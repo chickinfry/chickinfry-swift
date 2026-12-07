@@ -38,17 +38,24 @@ public struct SubscribeOptions: Sendable {
     }
 }
 
-public struct RealtimeClient: Sendable {
+@_spi(Generated) public struct RealtimeGrant: Decodable, Sendable {
+    let endpoint: String
+    let ticket: String
+    let channel: String
+}
+
+@_spi(Generated) public struct RealtimeClient: Sendable {
     private let transport: any Transport
 
-    @_spi(Generated) public init(transport: any Transport) { self.transport = transport }
+    public init(transport: any Transport) { self.transport = transport }
 
-    public func subscribe(_ channel: String, options: SubscribeOptions = .init()) async throws -> RealtimeSubscription {
-        guard !channel.isEmpty, channel.utf8.count <= 128,
-              !channel.utf8.contains(where: { $0 < 32 || $0 == 127 }) else {
-            throw ClientError(code: "invalid_argument", status: nil)
-        }
-        let state = SubscriptionState(transport: transport, channel: channel, options: options, probe: RealtimeProbe.current)
+    public func subscribe(
+        options: SubscribeOptions = .init(), isPublic: Bool,
+        open: @escaping @Sendable () async throws -> RealtimeGrant
+    ) async throws -> RealtimeSubscription {
+        let state = SubscriptionState(
+            transport: transport, options: options, probe: RealtimeProbe.current, isPublic: isPublic, open: open
+        )
         try await withTaskCancellationHandler {
             try await state.start()
         } onCancel: {
@@ -56,10 +63,6 @@ public struct RealtimeClient: Sendable {
         }
         return RealtimeSubscription(events: .init(state: state))
     }
-}
-
-@_spi(Generated) public protocol RealtimeClientOwner {
-    var realtime: RealtimeClient { get }
 }
 
 public struct RealtimeSubscription: Sendable {
@@ -140,11 +143,10 @@ actor SubscriptionState {
         var connection: UUID?
     }
 
-    private struct Ticket: Decodable, Sendable { let endpoint: String; let ticket: String }
-    private struct Empty: Encodable, Sendable {}
-
     private let transport: any Transport
-    private let channel: String
+    private let isPublic: Bool
+    private let open: @Sendable () async throws -> RealtimeGrant
+    private var channel = ""
     private let onGap: (@Sendable (RealtimeGap) async throws -> Void)?
     private let probe: RealtimeProbe?
     private let connect: RealtimeConnect
@@ -167,11 +169,13 @@ actor SubscriptionState {
     private var connections = 0
     private var backoff = 500
 
-    init(transport: any Transport, channel: String, options: SubscribeOptions, probe: RealtimeProbe?,
+    init(transport: any Transport, options: SubscribeOptions, probe: RealtimeProbe?, isPublic: Bool = false,
+         open: @escaping @Sendable () async throws -> RealtimeGrant,
          connect: @escaping RealtimeConnect = withRealtimeSocket) {
         self.transport = transport
+        self.isPublic = isPublic
+        self.open = open
         self.connect = connect
-        self.channel = channel
         self.onGap = options.onGap
         self.probe = probe
     }
@@ -183,7 +187,7 @@ actor SubscriptionState {
             ready = continuation
             armBudget()
             runner = Task { await run() }
-            if let transport = transport as? HTTPTransport, let session = transport.realtimeRenewal() {
+            if !isPublic, let transport = transport as? HTTPTransport, let session = transport.realtimeRenewal() {
                 renewal = Task { await renew(session) }
             }
         }
@@ -395,6 +399,7 @@ actor SubscriptionState {
                     throw ClientError(code: "internal", status: nil)
                 }
                 let mapped: String = switch code {
+                case "unauthenticated": "unauthenticated"
                 case "unauthorized_channel": "permission_denied"
                 case "already_subscribed": "internal"
                 case "too_many_channels": "resource_exhausted"
@@ -413,9 +418,16 @@ actor SubscriptionState {
     private func run() async {
         while active && !Task.isCancelled {
             do {
-                let ticket = try await transport.invoke("realtime.ticket", input: Empty(), as: Ticket.self)
+                let ticket = try await open()
                 guard active else { return }
-                guard completeMatch(ticket.ticket, uuidPattern) else { throw ClientError(code: "internal", status: nil) }
+                guard completeMatch(ticket.ticket, uuidPattern), !ticket.channel.isEmpty, ticket.channel.utf8.count <= 128,
+                      !ticket.channel.utf8.contains(where: { $0 < 32 || $0 == 127 }) else {
+                    throw ClientError(code: "internal", status: nil)
+                }
+                guard channel.isEmpty || channel.utf8.elementsEqual(ticket.channel.utf8) else {
+                    throw ClientError(code: "data_loss", status: nil)
+                }
+                channel = ticket.channel
                 let endpoint = try probe?.endpoint(ticket.endpoint) ?? realtimeEndpoint(ticket.endpoint)
                 guard let address = URL(string: endpoint + "?ticket=" + ticket.ticket) else {
                     throw ClientError(code: "internal", status: nil)

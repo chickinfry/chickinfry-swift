@@ -188,7 +188,7 @@ actor Driver {
                 try fields(["clientRef", "channel", "onGap", "eventHandler", "transport"])
                 guard realtimeTrial == nil, let entry = clients[try ref("clientRef")],
                       let plain = entry.plain else { throw ProtocolFailure.invalidArgs }
-                let trial = try RealtimeTrial(client: plain.realtime(), plain: plain, origin: entry.transport.origin, args: args)
+                let trial = try RealtimeTrial(plain: plain, origin: entry.transport.origin, args: args)
                 realtimeTrial = trial
                 await trial.start()
                 return .object(["accepted": .bool(true)])

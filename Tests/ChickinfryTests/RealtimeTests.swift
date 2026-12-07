@@ -1,21 +1,26 @@
 import Foundation
 import XCTest
-@testable import Chickinfry
+@_spi(Generated) @testable import Chickinfry
 
 private struct TicketTransport: Transport {
     func invoke<Input: Encodable & Sendable, Output: Decodable & Sendable>(
         _ operation: String, input: Input, as outputType: Output.Type
     ) async throws -> Output {
         let ticket = #"{"endpoint":"wss://10000000-0000-4000-8000-000000000001.chickinfry.app/realtime","#
-            + #""ticket":"20000000-0000-4000-8000-000000000002"}"#
+            + #""ticket":"20000000-0000-4000-8000-000000000002","channel":"orders"}"#
         return try JSONDecoder().decode(Output.self, from: Data(ticket.utf8))
     }
 }
 
 private actor Connects {
     private(set) var count = 0
+    private(set) var grants = 0
     private var sent: [[String: String]] = []
     func connected() { count += 1 }
+    func nextChannel() -> String {
+        grants += 1
+        return grants == 1 ? "orders" : "other"
+    }
     func record(_ text: String) {
         sent.append((try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: String]) ?? [:])
     }
@@ -36,8 +41,10 @@ final class RealtimeTests: XCTestCase {
     func testReconnectBackoffResetsOnlyAfterConfirmedReady() async throws {
         func connections(confirm: Bool) async throws -> Int {
             let log = Connects()
+            let transport = TicketTransport()
             let state = SubscriptionState(
-                transport: TicketTransport(), channel: "orders", options: .init(), probe: nil
+                transport: transport, options: .init(), probe: nil,
+                open: { try await transport.invoke("orders.follow", input: "input", as: RealtimeGrant.self) }
             ) { _, opened, received in
                 await log.connected()
                 let socket = RealtimeSocket(send: { await log.record($0) }, close: {})
@@ -63,5 +70,29 @@ final class RealtimeTests: XCTestCase {
         let (good, bad) = try await (confirmed, unconfirmed)
         XCTAssertGreaterThanOrEqual(good, 4)
         XCTAssertLessThanOrEqual(bad, 3)
+    }
+
+    func testReconnectStopsBeforeOpeningADifferentChannel() async throws {
+        let log = Connects()
+        let state = SubscriptionState(
+            transport: TicketTransport(), options: .init(), probe: nil,
+            open: {
+                let channel = await log.nextChannel()
+                let data = Data(#"{"endpoint":"wss://10000000-0000-4000-8000-000000000001.chickinfry.app/realtime","ticket":"20000000-0000-4000-8000-000000000002","channel":"\#(channel)"}"#.utf8)
+                return try JSONDecoder().decode(RealtimeGrant.self, from: data)
+            }
+        ) { _, _, _ in
+            await log.connected()
+        }
+        do {
+            try await state.start()
+            XCTFail("The changed channel must terminate the subscription.")
+        } catch let error as ClientError {
+            XCTAssertEqual(error.code, "data_loss")
+        }
+        let connections = await log.count
+        let grants = await log.grants
+        XCTAssertEqual(connections, 1)
+        XCTAssertEqual(grants, 2)
     }
 }

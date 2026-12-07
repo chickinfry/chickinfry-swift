@@ -33,6 +33,10 @@ import Foundation
         try await runtime.perform(invocation, channel: .storage, bytes: HostFrame.encode(frame))
     }
 
+    func realtime(_ frame: [String: HostValue]) async throws {
+        _ = try await runtime.perform(invocation, channel: .realtime, bytes: HostFrame.encode(frame))
+    }
+
     public func log(level: String, message: String, fields: [String: LogValue]? = nil) async {
         struct Record: Encodable {
             let level: String

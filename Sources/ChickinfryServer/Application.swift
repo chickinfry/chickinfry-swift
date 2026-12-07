@@ -34,6 +34,10 @@ public struct Context: Codable, Sendable {
         Storage(name: name, host: databaseHost)
     }
 
+    @_spi(Generated) public func _realtime() -> Realtime {
+        Realtime(host: databaseHost)
+    }
+
     @_spi(Generated) public func _secret(_ name: String) async throws -> String {
         guard let host = databaseHost, let bytes = try? await host.environment(name),
               let frame = try? HostFrame.decode(bytes), case .string(let value) = frame["value"], !value.isEmpty else {

@@ -7,10 +7,9 @@ private final class RecoveryFailure: Error {
 }
 
 actor RealtimeTrial {
-    private let client: RealtimeClient
+    private let plain: PlainBridge
     private let readSnapshot: @Sendable () async throws -> Void
     private let origin: String
-    private let channel: String
     private let mode: String
     private let handler: String
     private var job: Task<Void, Never>?
@@ -33,12 +32,11 @@ actor RealtimeTrial {
     private var customer: RecoveryFailure?
     private var inspect: (@Sendable () async -> [String: Int])?
 
-    init(client: RealtimeClient, plain: PlainBridge, origin: String, args: JSON) throws {
+    init(plain: PlainBridge, origin: String, args: JSON) throws {
         guard origin.range(of: "^http://127\\.0\\.0\\.1:[0-9]+$", options: .regularExpression) != nil,
-              args["transport"] == .string("plain") else { throw ProtocolFailure.invalidArgs }
-        self.client = client
+              args["transport"] == .string("plain"), args["channel"] == .string("orders") else { throw ProtocolFailure.invalidArgs }
+        self.plain = plain
         self.origin = origin
-        self.channel = try args.text("channel")
         self.mode = try args.text("onGap")
         self.handler = try args.text("eventHandler")
         guard ["hold", "absent", "fail", "cause"].contains(mode),
@@ -124,7 +122,7 @@ actor RealtimeTrial {
         do {
             let options: SubscribeOptions = mode == "absent"
                 ? .init() : .init(onGap: { _ in try await self.recover() })
-            let result = try await client.subscribe(channel, options: options)
+            let result = try await plain.subscribe(options: options)
             subscription = result
             mark("subscribed")
             phase = "events"
