@@ -1,5 +1,5 @@
 import Foundation
-@_spi(Conformance) import Chickinfry
+@_spi(Conformance) @_spi(DeviceStorage) import Chickinfry
 
 let driverVersion = "1.0.0"
 let capabilities = ["client.create", "client.copy", "client.call", "session.store", "barrier", "session.trace", "client.transport"]
@@ -8,15 +8,17 @@ private struct ClientEntry: Sendable {
     let transport: HTTPTransport
     let fixture: String
     let store: ObservedStore?
+    let signupStore: DeviceSessionStore?
     let plain: PlainBridge?
     let auth: AuthBridge?
     let requiredAuth: RequiredAuthBridge?
     let emptySession: EmptySessionBridge?
 
-    init(transport: HTTPTransport, fixture: String, store: ObservedStore?) {
+    init(transport: HTTPTransport, fixture: String, store: ObservedStore?, signupStore: DeviceSessionStore? = nil) {
         self.transport = transport
         self.fixture = fixture
         self.store = store
+        self.signupStore = signupStore
         plain = fixture == "plain" ? PlainBridge(transport) : nil
         auth = fixture == "auth" ? AuthBridge(transport) : nil
         requiredAuth = fixture == "requiredAuth" ? RequiredAuthBridge(transport) : nil
@@ -93,6 +95,7 @@ actor Driver {
                 return
             }
             let available = capabilities + (protocolVersion == 2 ? ["realtime-v1"] : [])
+                + (requested.contains(.string("signup.device")) ? ["signup.device"] : [])
             guard let required = args["requiredCapabilities"].array,
                   required.allSatisfy({ $0.string.map(available.contains) ?? false }) else {
                 try reply(id, error: failure("unimplemented", kind: "unimplemented"))
@@ -204,7 +207,7 @@ actor Driver {
         }
         switch command {
         case "client.create":
-            try fields(["clientRef", "fixture", "origin", "requestTimeoutMs"], optional: protocolVersion == 2 ? ["storeRef", "bearerRef", "transport"] : ["storeRef", "bearerRef"])
+            try fields(["clientRef", "fixture", "origin", "requestTimeoutMs"], optional: protocolVersion == 2 ? ["storeRef", "bearerRef", "transport", "deviceDir"] : ["storeRef", "bearerRef", "deviceDir"])
             let construction = Conformance.Construction()
             defer { constructorCounts[id] = construction.count }
             return try Conformance.$construction.withValue(construction) {
@@ -224,7 +227,19 @@ actor Driver {
                     transport = try transport.withSession(store)
                 }
                 if args.object?["bearerRef"] != nil { transport = try transport.withBearer(credential(ref("bearerRef"))) }
-                clients[name] = ClientEntry(transport: transport, fixture: fixture, store: store)
+                var signupStore: DeviceSessionStore?
+                if let directory = args.object?["deviceDir"] {
+                    let expected = FileManager.default.currentDirectoryPath + "/signup-device"
+                    guard directory == .string(expected), fixture == "requiredAuth", args["caseId"] == .string("C-11"),
+                          args.object?["storeRef"] == nil, args.object?["bearerRef"] == nil else {
+                        throw ProtocolFailure.invalidArgs
+                    }
+                    let device = try DeviceSessionStore(origin: transport.origin, app: "conformance",
+                        project: "conformance", environment: "default", persist: .dir(expected))
+                    transport = try transport.withSession(device)
+                    signupStore = device
+                }
+                clients[name] = ClientEntry(transport: transport, fixture: fixture, store: store, signupStore: signupStore)
                 return .object(["clientRef": .string(name), "constructorNetworkRequests": .int(construction.count)])
             }
         case "client.copy":
@@ -326,6 +341,11 @@ actor Driver {
             try await store.save(record(args, origin: store.origin))
             let state = await store.state()
             return .object(["revision": .int(state.1), "accessRef": args["accessRef"], "refreshRef": args["refreshRef"]])
+        case "signup.store.read", "signup.store.expire":
+            try fields(["clientRef"])
+            guard args["caseId"] == .string("C-11"),
+                  let store = clients[try ref("clientRef")]?.signupStore else { throw ProtocolFailure.invalidReference }
+            return .object(["attempts": .int(try await store.signupFixture(age: command == "signup.store.expire"))])
         case "session.store.read":
             try fields(["storeRef", "includeTrace"])
             guard let store = stores[try ref("storeRef")] else { throw ProtocolFailure.invalidReference }

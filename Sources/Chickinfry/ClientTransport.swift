@@ -38,6 +38,7 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
     private let timeout: TimeInterval
     private let bearer: String?
     private let store: (any SessionStore)?
+    private let signupScope: SignupDeviceScope?
 
     // Default reflection includes private credentials, so expose no stored properties.
     public var description: String { "HTTPTransport" }
@@ -55,13 +56,38 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
         self.timeout = timeout
         self.bearer = nil
         self.store = nil
+        self.signupScope = nil
     }
 
-    private init(origin: String, timeout: TimeInterval, bearer: String?, store: (any SessionStore)?) {
+    private init(origin: String, timeout: TimeInterval, bearer: String?, store: (any SessionStore)?,
+                 signupProject: String? = nil) {
         self.origin = origin
         self.timeout = timeout
         self.bearer = bearer
         self.store = store
+        self.signupScope = signupProject.map { SignupDeviceScope(project: $0) }
+    }
+
+    @_spi(Generated)
+    public func configuredSignupDevice(project: String) -> Self {
+        #if os(iOS)
+        guard store == nil, bearer == nil, !project.isEmpty else { return self }
+        return Self(origin: origin, timeout: timeout, bearer: nil, store: nil, signupProject: project)
+        #else
+        return self
+        #endif
+    }
+
+    @_spi(Generated)
+    public func storedSignupAttempt() async throws -> (managed: Bool, attempt: String?) {
+        guard let device = try await signupDevice() else { return (false, nil) }
+        return (true, try await device.singleSignupAttempt())
+    }
+
+    private func signupDevice() async throws -> DeviceSessionStore? {
+        if let device = store as? DeviceSessionStore { return device }
+        guard let signupScope, store == nil, bearer == nil else { return nil }
+        return try await signupScope.resolve(origin: origin)
     }
 
     /// Returns an explicit bearer copy, without session storage or automatic refresh.
@@ -100,7 +126,7 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
         value.deviceAuthGeneration = before.authGeneration
         let accepted = value
         let generation = try await store.coordinator.targetAuthenticationGeneration(before, session: session, consuming: attempt)
-        return try await store.coordinator.acceptAuthenticated(accepted, store: store, authGeneration: generation,
+        let result = try await store.coordinator.acceptAuthenticated(accepted, store: store, authGeneration: generation,
                                                            localAuthGeneration: before.localAuthGeneration, lateIsEmpty: true,
                                                            recovery: DeviceRecovery(before: before, writtenSession: accepted, writtenAuthGeneration: generation, session: accepted,
                                                                                     authGeneration: generation, consuming: attempt,
@@ -112,6 +138,10 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
             try await store.save(accepted)
             return .persisted
         }
+        if result != nil, let device = store as? DeviceSessionStore, let email = attempt?.email ?? confirmedEmail {
+            await device.suppressConsumedSignup(email, after: before)
+        }
+        return result
     }
 
     static func validateToken(_ token: String) throws {
@@ -143,6 +173,9 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
     private func invoke<Input: Encodable & Sendable, Output: Decodable & Sendable>(
         _ operation: String, input: Input, as outputType: Output.Type, isPublic: Bool, read: OfflineRead<Output>? = nil
     ) async throws -> Output {
+        if store == nil, let device = try await signupDevice() {
+            return try await withSession(device).invoke(operation, input: input, as: outputType, isPublic: isPublic, read: read)
+        }
         let deadline = CallDeadline(timeout: timeout)
         #if CHICKINFRY_CONFORMANCE
         let observation = Conformance.call
@@ -172,14 +205,25 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
               let url = URL(string: origin + "/" + operation) else {
             throw ClientError(code: "invalid_input", status: nil)
         }
-        let device = (store as? DeviceSessionStore).flatMap { $0.hasDurableState ? $0 : nil }
-        if operation == "auth.logout", let device {
-            return try await logout(device: device, url: url, body: body, deadline: deadline,
+        let signupDevice = store as? DeviceSessionStore
+        let device = signupDevice.flatMap { $0.hasDurableState ? $0 : nil }
+        if operation == "auth.logout", let signupDevice {
+            return try await logout(device: signupDevice, url: url, body: body, deadline: deadline,
                                     as: outputType, isPublic: isPublic)
         }
         let authenticates = isPublic && ["auth.signin", "auth.signup", "auth.identity", "auth.verify_email"].contains(operation)
+        let authInput = authenticates ? (try? JSONDecoder().decode(SignupTarget.self, from: body)) : nil
+        let attemptID = authInput?.attempt
+        let email = authInput?.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let started = Date()
+        let signup = operation == "auth.signup" ? try await signupDevice?.reserveSignup(startedAt: started) : nil
+        let switching = isPublic && ["auth.signin", "auth.identity", "auth.verify_email"].contains(operation)
+            ? try await signupDevice?.prepareSignupAuthentication(verifying: operation == "auth.verify_email") : nil
         let snapshot = store == nil ? (record: nil, adopt: nil)
-            : try await deadline.wait { try await invocationSession(authenticating: authenticates) }
+            : try await deadline.wait {
+                try await invocationSession(authenticating: authenticates, attemptID: attemptID,
+                                            confirmedEmail: email, prepared: switching)
+            }
         let stored = snapshot.record
         guard store == nil || stored != nil || (isPublic && operation != "auth.refresh") else {
             throw ClientError(code: "missing_session", status: nil)
@@ -191,7 +235,12 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
             let accept: (@Sendable (Data, Int) async throws -> Void)?
             if let adopt {
                 accept = { data, status in
-                    if operation == "auth.signup", (try? JSONDecoder().decode(PendingSignup.self, from: data)) != nil {
+                    if operation == "auth.signup", let pending = try? JSONDecoder().decode(PendingSignup.self, from: data) {
+                        guard pending.accepted else { throw ClientError(code: "internal", status: status) }
+                        if let signupDevice, let (before, reservation) = signup, let email {
+                            try await signupDevice.saveSignup(id: pending.attempt, email: email, startedAt: started,
+                                                              after: before, reservation: reservation)
+                        }
                         return
                     }
                     guard let response = try? JSONDecoder().decode(RefreshOutput.self, from: data),
@@ -201,7 +250,23 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
                     #if CHICKINFRY_CONFORMANCE
                     Conformance.call?.credentials(record)
                     #endif
+                    if let signupDevice, let (before, reservation) = signup {
+                        do {
+                            try await signupDevice.cancelSignup(reservation, after: before)
+                        } catch let error as ClientError where error.detail == "device_storage_unavailable"
+                            || error.detail == "device_storage_full" {
+                            // The server already authenticated the client. Adoption can preserve the session in memory.
+                        }
+                    }
                     try await deadline.wait { try await adopt(record) }
+                    if let signupDevice, let switching, let attemptID, operation == "auth.verify_email" {
+                        do {
+                            try await signupDevice.clearVerifiedOverflow(attemptID, after: switching)
+                        } catch let error as ClientError where error.detail == "device_storage_unavailable"
+                            || error.detail == "device_storage_full" {
+                            // Keep the unconfirmed storage marker until it can be cleared or expires.
+                        }
+                    }
                 }
             } else { accept = nil }
             let cacheSession = session.flatMap { $0.deviceAuthGeneration == nil ? nil : $0 }
@@ -254,13 +319,22 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
                 let refreshed = try await deadline.wait {
                     try await refreshSession(stored, store: store)
                 }
-                let latest = try await deadline.wait { try await invocationSession(authenticating: authenticates) }
+                let latest = try await deadline.wait {
+                    try await invocationSession(authenticating: authenticates, attemptID: attemptID, confirmedEmail: email)
+                }
                 guard let refreshed, let session = latest.record, session.credential == refreshed.credential else {
                     throw ClientError(code: "session_changed", status: nil)
                 }
                 return try await perform(session, adopt: latest.adopt, final: true)
             }
         } catch let rejection as ServerRejection {
+            if let signupDevice, let (before, reservation) = signup,
+               let status = rejection.error.status, (400..<500).contains(status) {
+                try await signupDevice.cancelSignup(reservation, after: before)
+            }
+            if let signupDevice, let switching, let status = rejection.error.status, (400..<500).contains(status) {
+                try await signupDevice.rejectAuthentication(switching)
+            }
             throw rejection.error
         }
     }
@@ -338,8 +412,20 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
 
     private typealias SessionAdoption = @Sendable (SessionRecord) async throws -> Void
 
-    private func invocationSession(authenticating: Bool) async throws -> (record: SessionRecord?, adopt: SessionAdoption?) {
+    private func invocationSession(authenticating: Bool, attemptID: String? = nil,
+                                   confirmedEmail: String? = nil,
+                                   prepared: DeviceSnapshot? = nil) async throws -> (record: SessionRecord?, adopt: SessionAdoption?) {
         guard let store else { return (nil, nil) }
+        if let prepared {
+            return (nil, { session in
+                let consumed = prepared.attempts.first { $0.id == attemptID }
+                let accepted = try await adoptDeviceSession(session, store: store, after: prepared,
+                                                            consuming: consumed, confirmedEmail: confirmedEmail)
+                guard accepted?.credential == session.credential else {
+                    throw ClientError(code: "session_changed", status: nil)
+                }
+            })
+        }
         if let memory = store as? MemoryStore {
             let snapshot = await memory.snapshot()
             try await store.coordinator.checkInvocation(snapshot.record)
@@ -358,7 +444,9 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
                 throw ClientError(code: "session_changed", status: nil)
             }
             return (record, { session in
-                let accepted = try await adoptDeviceSession(session, store: store, after: before)
+                let consumed = before.attempts.first { $0.id == attemptID }
+                let accepted = try await adoptDeviceSession(session, store: store, after: before,
+                                                            consuming: consumed, confirmedEmail: confirmedEmail)
                 guard accepted?.credential == session.credential else {
                     throw ClientError(code: "session_changed", status: nil)
                 }
@@ -514,6 +602,25 @@ public struct HTTPTransport: Transport, CustomStringConvertible, CustomDebugStri
         }
         return scheme + "://" + authority
     }
+}
+
+private actor SignupDeviceScope {
+    let project: String
+    private var store: DeviceSessionStore?
+
+    init(project: String) { self.project = project }
+
+    func resolve(origin: String) throws -> DeviceSessionStore {
+        if let store { return store }
+        let device = try DeviceSessionStore(origin: origin, app: "app", project: project, environment: "default")
+        store = device
+        return device
+    }
+}
+
+private struct SignupTarget: Decodable {
+    let email: String?
+    let attempt: String?
 }
 
 private struct PendingSignup: Decodable {

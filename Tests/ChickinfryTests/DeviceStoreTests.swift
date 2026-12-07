@@ -658,6 +658,49 @@ func deviceStorageErrorsKeepTheirCategory(code: String, expected: String) async 
     }
 }
 
+@Test func deviceSignupCompletionsShareStorageAndRespectLogout() async throws {
+    try await withDeviceFixture { root, app in
+        let first = try deviceStore(root, app)
+        let second = try deviceStore(root, app)
+        let firstStart = try await first.snapshot()
+        let secondStart = try await second.snapshot()
+        let firstID = UUID().uuidString
+        let secondID = UUID().uuidString
+        try await first.saveSignup(id: firstID, email: "first@example.test", startedAt: Date(), after: firstStart)
+        try await second.saveSignup(id: secondID, email: "second@example.test", startedAt: Date(), after: secondStart)
+        let both = try await first.snapshot()
+        #expect(Set(both.attempts.map(\.id)) == [firstID, secondID])
+        #expect(try await second.singleSignupAttempt() == nil)
+        #expect(try await first.logout(ifGeneration: both.generation))
+        try await second.saveSignup(id: UUID().uuidString, email: "late@example.test", startedAt: Date(), after: secondStart)
+        #expect(try await first.snapshot().attempts.isEmpty)
+    }
+}
+
+@Test(arguments: [2, 3]) func deviceSignupOverflowRemainsAmbiguousWhenReopened(expired: Int) async throws {
+    try await withDeviceFixture { root, app in
+        let first = try deviceStore(root, app)
+        let second = try deviceStore(root, app)
+        let now = Date()
+        var lastID = ""
+        for index in 0..<4 {
+            let started = index < expired ? now.addingTimeInterval(-82_800) : now
+            let (before, reservation) = try await first.reserveSignup(startedAt: started)
+            lastID = UUID().uuidString
+            try await first.saveSignup(id: lastID, email: "pending@example.test",
+                                       startedAt: started, after: before, reservation: reservation)
+        }
+        let later = now.addingTimeInterval(7200)
+        let expected = expired == 3 ? lastID : nil
+        #expect(try await first.singleSignupAttempt(now: later) == expected)
+        #expect(try await second.singleSignupAttempt(now: later) == expected)
+        let state = try await second.snapshot()
+        #expect(state.attempts.count == 4 - expired)
+        #expect(try await second.logout(ifGeneration: state.generation))
+        #expect(try await first.snapshot().attempts.isEmpty)
+    }
+}
+
 @Test func deviceAttemptsStayWithTheirScreenAndAreConsumedAtomically() async throws {
     try await withDeviceFixture { root, app in
         let store = try deviceStore(root, app)
@@ -689,6 +732,32 @@ func deviceStorageErrorsKeepTheirCategory(code: String, expected: String) async 
         #expect(otherPreserved)
         let expired = try #require(ISO8601DateFormatter().date(from: expires))
         #expect(try await last.attempt(screen: "second", now: expired) == nil)
+    }
+}
+
+@Test(arguments: [0, 3, nil] as [Int?], [false, true])
+func verificationAndLogoutClearAcceptedOverflow(index: Int?, memoryOnly: Bool) async throws {
+    try await withDeviceFixture { root, app in
+        let first = try DeviceSessionStore(origin: deviceOrigin, app: app, project: "project", environment: "test",
+                                           persist: memoryOnly ? .disabled : .dir(root.path))
+        let emails = ["pending@example.test", "other@example.test", "pending@example.test", "pending@example.test"]
+        let ids = emails.map { _ in UUID().uuidString }
+        let now = Date()
+        for (id, email) in zip(ids, emails) {
+            let (before, reservation) = try await first.reserveSignup(startedAt: now)
+            try await first.saveSignup(id: id, email: email, startedAt: now, after: before, reservation: reservation)
+        }
+        let reopened = memoryOnly ? first : try deviceStore(root, app)
+        guard let index else {
+            let before = try await reopened.snapshot()
+            #expect(try await reopened.logout(ifGeneration: before.generation))
+            #expect(try await reopened.snapshot().attempts.isEmpty)
+            return
+        }
+        let before = try await reopened.prepareSignupAuthentication(verifying: true)
+        let email = try #require(before.attempts.first { $0.id == ids[index] }?.email)
+        #expect(try await reopened.install(deviceRecord(), consumingEmail: email, ifGeneration: before.generation))
+        #expect(try await reopened.singleSignupAttempt() == ids[1])
     }
 }
 
@@ -1660,6 +1729,37 @@ func deviceRejoinExplicitAuthenticationClearsObservedPeerMarks(cleanupFails: Boo
         calls.updateFailure = nil
         try rejoinPeer(root, app) { $0.attempts.append(rejoinAttempt(screen: "peer")) }
         await deviceFailure("failed_precondition") { _ = try await loadSession(store, origin: deviceOrigin) }
+    }
+}
+
+@Test func immediateSignupKeepsSessionWhenReservationCleanupCannotWrite() async throws {
+    try await withDeviceFixture { root, app in
+        let credential = try deviceRecord()
+        let body = try JSONSerialization.data(withJSONObject: [
+            "access_token": credential.accessToken, "refresh_token": credential.refreshToken,
+            "expires_at": credential.expiresAt, "refresh_expires_at": credential.refreshExpiresAt,
+            "user_id": credential.userID, "session_id": credential.sessionID,
+        ])
+        let gate = PeerGate()
+        let server = try LoopbackServer([.gatedReply(200, body, gate)])
+        do {
+            let calls = FakeKeychainCalls(root: root)
+            let store = try DeviceSessionStore(origin: server.origin, app: app, project: "project", environment: "test",
+                                               persist: .dir(root.path), keychainCalls: calls, protected: true)
+            let transport = try HTTPTransport(origin: server.origin).withSession(store)
+            let signup = Task {
+                try await transport.invokePublic("auth.signup", input: ["email": "pending@example.test"], as: Empty.self)
+            }
+            await server.log.waitForRequests(1)
+            calls.updateFailure = errSecInteractionNotAllowed
+            await gate.open()
+            _ = try await signup.value
+            #expect(try await loadSession(store, origin: server.origin)?.sessionID == credential.sessionID)
+        } catch {
+            await server.stop()
+            throw error
+        }
+        await server.stop()
     }
 }
 

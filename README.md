@@ -37,12 +37,12 @@ let result: ReadOutput = try await transport.invoke(
 
 ## Device persistence
 
-The runtime's device adapter stores a session and up to three pending sign-up
-attempts in one versioned authentication bundle, limited to 8 KiB. Generated
-authentication clients supply the application, project, environment, origin, and
-sign-up screen context. Explicit bearer transports never save request credentials.
-The adapter's integration interface is SPI; generated default wiring is managed
-separately from this runtime package.
+The device adapter stores a session and pending sign-up attempts in a versioned
+authentication bundle limited to 8 KiB. It stores up to three complete attempt
+records and retains additional accepted attempts with their number, email, and
+expiry while the bundle has space. iOS can attach its app-private store by
+default. Desktop sign-up restoration requires a store attached with an
+explicit app scope. Explicit bearer transports never save request credentials.
 
 iOS requires a device-only, non-synchronizing Keychain item and excludes its
 application support directory from backup. It never falls back to a plaintext

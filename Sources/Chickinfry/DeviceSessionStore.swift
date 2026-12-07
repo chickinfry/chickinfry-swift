@@ -126,6 +126,14 @@ struct DeviceState: Codable, Sendable {
     var authenticationSwitches: [AuthenticationSwitch] = []
     var session: StoredSession?
     var attempts: [DeviceAttempt] = []
+    var signupOverflow: [String: Int64]? {
+        didSet {
+            guard let acceptedOverflowEmails else { return }
+            let retained = acceptedOverflowEmails.filter { signupOverflow?[$0.key] != nil }
+            self.acceptedOverflowEmails = retained.isEmpty ? nil : retained
+        }
+    }
+    var acceptedOverflowEmails: [String: String]?
     var refreshUncertain = false
     var refreshRequestID: String?
     var observedAt: Int64 = 0
@@ -144,12 +152,22 @@ struct DeviceState: Codable, Sendable {
     mutating func prune(now: Int64) throws {
         let time = max(observedAt, now)
         attempts = try attempts.filter { try $0.expiry() > time }
+        if let signupOverflow {
+            let live = signupOverflow.filter { $0.value > time }
+            self.signupOverflow = live.isEmpty ? nil : live
+        }
         observedAt = time
     }
 
     func validatePayload() throws {
         guard attempts.count <= DeviceLimits.attempts else { throw deviceError("device_storage_full") }
-        guard observedAt >= 0, session != nil || !refreshUncertain,
+        guard observedAt >= 0,
+              signupOverflow?.allSatisfy({ UUID(uuidString: $0.key) != nil && $0.value >= 0 }) ?? true,
+              acceptedOverflowEmails?.allSatisfy({ id, email in
+                  signupOverflow?[id] != nil && !email.isEmpty && email.count <= DeviceLimits.emailCharacters
+                      && !email.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+              }) ?? true,
+              session != nil || !refreshUncertain,
               session?.origin == nil || session?.origin == scope.origin,
               Set(attempts.map(\.screen)).count == attempts.count else { throw deviceError("device_storage_corrupt") }
         if let refreshRequestID {
@@ -184,6 +202,10 @@ private final class DeviceContext: @unchecked Sendable {
     private var blocked: ClientError?
     private var installation: String?
     private var liveSwitches: Set<String> = []
+    private var signupGeneration: UInt64?
+    private var signups: [DeviceAttempt] = []
+    private var consumedEmails: Set<String> = []
+    private var signupReservations: [String: String] = [:]
     func check() throws { try lock.withLock { if let blocked { throw blocked } } }
     func block(_ error: ClientError) {
         var blockedError = error
@@ -194,12 +216,73 @@ private final class DeviceContext: @unchecked Sendable {
         lock.withLock {
             let changed = installation != nil && installation != value
             installation = value
+            if changed { signups = []; signupGeneration = nil; consumedEmails = []; signupReservations = [:] }
             return changed
         }
     }
     func rememberSwitch(_ id: String) { lock.withLock { _ = liveSwitches.insert(id) } }
     func knowsSwitch(_ id: String) -> Bool { lock.withLock { liveSwitches.contains(id) } }
     func forgetSwitch(_ id: String) { lock.withLock { _ = liveSwitches.remove(id) } }
+
+    func rememberSignup(_ attempt: DeviceAttempt, reservation: String?, installation expected: String?, generation: UInt64) {
+        lock.withLock {
+            guard installation == expected else { return }
+            guard signupGeneration.map({ $0 <= generation }) ?? true else { return }
+            if signupGeneration != generation {
+                signups = []; consumedEmails = []; signupReservations = [:]; signupGeneration = generation
+            }
+            signups.removeAll { $0.id == attempt.id }
+            signups.append(attempt)
+            if let reservation { signupReservations[reservation] = attempt.id }
+        }
+    }
+
+    func knowsSignups(_ ids: Dictionary<String, Int64>.Keys, generation: UInt64) -> Bool {
+        lock.withLock {
+            guard signupGeneration == generation else { return ids.isEmpty }
+            let active = Set(signups.map(\.id))
+            return ids.allSatisfy { active.contains($0) || signupReservations[$0].map(active.contains) == true }
+        }
+    }
+
+    func rebaseSignups(from: UInt64, to: UInt64) {
+        lock.withLock { if signupGeneration == from { signupGeneration = to } }
+    }
+
+    func reservations(for attempts: Set<String>) -> Set<String> {
+        lock.withLock { Set(signupReservations.filter { attempts.contains($0.value) }.keys) }
+    }
+
+    func suppressSignup(email: String, installation expected: String?, generation: UInt64) {
+        lock.withLock {
+            guard installation == expected, signupGeneration.map({ $0 <= generation }) ?? true else { return }
+            if signupGeneration != generation {
+                signups = []; consumedEmails = []; signupReservations = [:]; signupGeneration = generation
+            }
+            consumedEmails.insert(email)
+        }
+    }
+
+    func consumedSignups(generation: UInt64) -> Set<String> {
+        lock.withLock { signupGeneration == generation ? consumedEmails : [] }
+    }
+
+    func pendingSignups(generation: UInt64) -> [DeviceAttempt] {
+        lock.withLock {
+            guard generation == signupGeneration else { return [] }
+            let now = Int64(Date().timeIntervalSince1970)
+            signups.removeAll { ((try? $0.expiry()) ?? 0) <= now }
+            return signups
+        }
+    }
+
+    func removeSignups(email: String? = nil, through generation: UInt64) {
+        lock.withLock {
+            guard let cached = signupGeneration, cached <= generation else { return }
+            if let email { signups.removeAll { $0.email == email } }
+            else { signups = []; consumedEmails = []; signupReservations = [:] }
+        }
+    }
 }
 
 private final class DeviceContexts: @unchecked Sendable {
@@ -278,6 +361,17 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
     }
 
     public func snapshot(preparingAuthentication: Bool) async throws -> DeviceSnapshot {
+        try await snapshot(preparingAuthentication: preparingAuthentication, clearingRetiredSignups: false,
+                           reservesEmptySession: false)
+    }
+
+    func prepareSignupAuthentication(verifying: Bool) async throws -> DeviceSnapshot {
+        try await snapshot(preparingAuthentication: true, clearingRetiredSignups: true,
+                           reservesEmptySession: verifying)
+    }
+
+    private func snapshot(preparingAuthentication: Bool, clearingRetiredSignups: Bool,
+                          reservesEmptySession: Bool) async throws -> DeviceSnapshot {
         do {
         let floor = await coordinator.authenticationGenerationFloor()
         let prepared = try transaction { state in
@@ -285,6 +379,7 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
             let clearsPeer = preparingAuthentication && (recoveryBlocked(state)
                 || state.authenticationSwitches.contains(where: { !context.knowsSwitch($0.id) }))
             if clearsPeer {
+                if clearingRetiredSignups, state.session != nil { state.attempts = []; state.signupOverflow = nil }
                 state.session = nil
                 state.authenticationSwitches = []
                 state.refreshUncertain = false
@@ -294,7 +389,7 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
                 changed = true
             }
             var switchID: String?
-            if preparingAuthentication, state.session != nil {
+            if preparingAuthentication, state.session != nil || reservesEmptySession {
                 switchID = UUID().uuidString
                 state.authenticationSwitches.append(.init(id: switchID!, generation: state.authGeneration))
                 try state.advance()
@@ -371,6 +466,8 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
             if state.authenticationSwitches.contains(where: { !context.knowsSwitch($0.id) }) {
                 state.session = nil
                 state.authenticationSwitches = []
+                state.attempts = []
+                state.signupOverflow = nil
                 state.refreshUncertain = false
                 state.refreshRequestID = nil
                 try state.advanceAuthentication()
@@ -394,7 +491,7 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
         let session = state.refreshUncertain || blocked ? nil
             : try state.session?.restore(generation: state.generation, authGeneration: state.authGeneration)
         return DeviceSnapshot(generation: state.generation, authGeneration: state.authGeneration,
-                              localAuthGeneration: state.authGeneration, session: session, attempts: state.attempts,
+                              localAuthGeneration: state.authGeneration, session: session, attempts: signupAttempts(in: state),
                               userID: state.session?.userID, sessionID: state.session?.sessionID,
                               authenticationSwitchID: switchID, state: state)
     }
@@ -414,7 +511,7 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
             if !applied(state) {
                 let switchID = pending.before.authenticationSwitchID
                 let ownsSwitch = switchID == nil || state.authenticationSwitches.contains(where: { $0.id == switchID })
-                let ownsAttempt = pending.consuming == nil || state.attempts.contains(where: {
+                let ownsAttempt = pending.consuming == nil || signupAttempts(in: state).contains(where: {
                     $0.id == pending.consuming?.id && $0.screen == pending.consuming?.screen
                 })
                 let ownsRefresh = !pending.ownsRefresh || (pending.refreshRequestID != nil
@@ -433,19 +530,25 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
         }
         guard classify(snapshot.state) else { return .stale(snapshot) }
         do {
-            return try transaction { state in
+            let outcome: DeviceRecoveryResult = try transaction { state in
                 observed = try snapshotValue(state)
                 guard classify(state) else { return (.stale(observed), false) }
                 observed = try snapshotValue(state)
                 let reflected = applied(state)
                 let sameSession = state.session == StoredSession(pending.session)
-                let consumes = pending.consumingEmail.map { email in state.attempts.contains { $0.email == email } } ?? false
+                let consumes = pending.consumingEmail.map { email in signupAttempts(in: state).contains { $0.email == email } } ?? false
                 if pending.installsSession, recoveryBlocked(state), !(reflected && sameSession) {
                     return (.memory(observed, blocked: true, recovery: pending), false)
                 }
                 if !pending.installsSession && !consumes { return (.stale(observed), false) }
                 if reflected && sameSession && !consumes { return (.settled(observed), false) }
+                if let email = recovery.consumingEmail { removeSignups(email: email, from: &state) }
                 if pending.installsSession {
+                    if pending.before.authenticationSwitchID != nil,
+                       let user = state.session?.userID, user != pending.session.userID {
+                        state.attempts = []
+                        state.signupOverflow = nil
+                    }
                     if reflected {
                         // Rebase only after the complete credential transition proves our previous write applied.
                         pending.before = observed
@@ -461,12 +564,18 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
                     pending.writtenSession = pending.session
                     pending.writtenAuthGeneration = pending.authGeneration
                 }
-                // Only consumption changes attempts locally; preserve peer additions and deletions.
-                if let email = recovery.consumingEmail { state.attempts.removeAll { $0.email == email } }
                 try state.advance()
                 try state.prune(now: Int64(Date().timeIntervalSince1970))
                 return (.settled(try snapshotValue(state)), true)
             }
+            if case .settled = outcome, let email = recovery.consumingEmail {
+                context.removeSignups(email: email, through: recovery.before.localAuthGeneration)
+            }
+            if case .settled(let latest) = outcome,
+               recovery.before.userID == nil || recovery.before.userID == latest.userID {
+                context.rebaseSignups(from: recovery.before.localAuthGeneration, to: latest.localAuthGeneration)
+            }
+            return outcome
         } catch let error as ClientError
             where error.detail == "device_storage_unavailable" || error.detail == "device_storage_full" {
             let blocked = !pending.installsSession || recoveryBlocked(observed.state)
@@ -554,8 +663,18 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
     public func install(_ session: SessionRecord, consumingEmail: String?, ifGeneration: UInt64,
                         authGeneration: UInt64? = nil) async throws -> Bool {
         guard session.origin == origin else { throw ClientError(code: "origin_mismatch", status: nil) }
+        var originalAuthGeneration: UInt64 = 0
+        var nextAuthGeneration: UInt64 = 0
+        var switchedAccount = false
         let installed = try transaction { state in
             guard state.generation == ifGeneration else { return (false, false) }
+            originalAuthGeneration = state.authGeneration
+            switchedAccount = state.session.map { $0.userID != session.userID } ?? false
+            if !state.authenticationSwitches.isEmpty, switchedAccount {
+                state.attempts = []
+                state.signupOverflow = nil
+            }
+            if let consumingEmail { removeSignups(email: consumingEmail, from: &state) }
             if let authGeneration {
                 guard authGeneration >= state.authGeneration else { return (false, false) }
                 state.authGeneration = authGeneration
@@ -563,14 +682,18 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
                 try state.advanceAuthentication()
             }
             try state.advance()
+            nextAuthGeneration = state.authGeneration
             state.session = StoredSession(session)
             state.authenticationSwitches = []
             state.refreshUncertain = false
             state.refreshRequestID = nil
-            if let consumingEmail { state.attempts.removeAll { $0.email == consumingEmail } }
             return (true, true)
         }
-        if installed { await coordinator.discardVolatileSession() }
+        if installed {
+            if let consumingEmail { context.removeSignups(email: consumingEmail, through: originalAuthGeneration) }
+            if !switchedAccount { context.rebaseSignups(from: originalAuthGeneration, to: nextAuthGeneration) }
+            await coordinator.discardVolatileSession()
+        }
         return installed
     }
 
@@ -617,18 +740,24 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
     public func logout(ifGeneration: UInt64) async throws -> Bool {
         let floor = await coordinator.authenticationGenerationFloor()
         do {
+            var originalAuthGeneration: UInt64 = 0
             let removed = try transactionWithFiles(purgeReadCache: true) { state, _ in
                 guard state.generation == ifGeneration else { return (false, false) }
+                originalAuthGeneration = state.authGeneration
                 try state.advanceAuthentication(after: floor)
                 try state.advance()
                 state.session = nil
                 state.authenticationSwitches = []
                 state.attempts = []
+                state.signupOverflow = nil
                 state.refreshUncertain = false
                 state.refreshRequestID = nil
                 return (true, true)
             }
-            if removed { await coordinator.discardVolatileSession() }
+            if removed {
+                context.removeSignups(through: originalAuthGeneration)
+                await coordinator.discardVolatileSession()
+            }
             return removed
         } catch let error as ClientError {
             if error.code != "offline_storage_error" { context.block(error) }
@@ -652,6 +781,112 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
         }
     }
 
+    func reserveSignup(startedAt: Date) throws -> (DeviceSnapshot, String) {
+        try transaction { state in
+            let reservation = UUID().uuidString
+            var pending = state.signupOverflow ?? [:]
+            pending[reservation] = Int64(startedAt.timeIntervalSince1970) + 86_400
+            state.signupOverflow = pending
+            try state.advance()
+            return ((try snapshotValue(state), reservation), true)
+        }
+    }
+
+    func cancelSignup(_ reservation: String, after before: DeviceSnapshot) throws {
+        try transaction { state in
+            guard state.installation == before.state.installation,
+                  state.signupOverflow?.removeValue(forKey: reservation) != nil else { return ((), false) }
+            try state.advance()
+            return ((), true)
+        }
+    }
+
+    func saveSignup(id: String, email: String, startedAt: Date, after before: DeviceSnapshot,
+                    reservation: String? = nil) throws {
+        let formatter = ISO8601DateFormatter()
+        let acceptedAt = formatter.string(from: startedAt)
+        let expiresAt = formatter.string(from: startedAt.addingTimeInterval(86_400))
+        let pending = DeviceAttempt(id: id, email: email, screen: id, acceptedAt: acceptedAt,
+                                    expiresAt: expiresAt, sequence: before.generation)
+        try pending.validate()
+        let keepInMemory: Bool
+        var signupGeneration = before.localAuthGeneration
+        do {
+            keepInMemory = try transaction { state in
+                guard state.installation == before.state.installation else { return (false, false) }
+                let sameUser = before.userID != nil && state.session?.userID == before.userID
+                guard state.authGeneration == before.localAuthGeneration
+                    || (reservation != nil && sameUser) else { return (false, false) }
+                if let reservation, state.signupOverflow?.removeValue(forKey: reservation) == nil {
+                    return (false, false)
+                }
+                signupGeneration = state.authGeneration
+                try state.prune(now: Int64(Date().timeIntervalSince1970))
+                try state.advance()
+                state.attempts.removeAll { $0.id == id }
+                if state.attempts.count >= DeviceLimits.attempts {
+                    var overflow = state.signupOverflow ?? [:]
+                    overflow[id] = try pending.expiry()
+                    state.signupOverflow = overflow
+                    if state.acceptedOverflowEmails == nil { state.acceptedOverflowEmails = [:] }
+                    state.acceptedOverflowEmails?[id] = email
+                    return (false, true)
+                }
+                state.signupOverflow?.removeValue(forKey: id)
+                let attempt = DeviceAttempt(
+                    id: id, email: email, screen: id, acceptedAt: acceptedAt,
+                    expiresAt: expiresAt, sequence: state.generation
+                )
+                try attempt.validate()
+                state.attempts.append(attempt)
+                return (false, true)
+            }
+        } catch let error as ClientError where error.detail == "device_storage_unavailable" || error.detail == "device_storage_full" {
+            keepInMemory = true
+        }
+        if keepInMemory {
+            context.rememberSignup(pending, reservation: reservation, installation: before.state.installation,
+                                   generation: signupGeneration)
+        }
+    }
+
+    func clearVerifiedOverflow(_ attempt: String, after before: DeviceSnapshot) throws {
+        try transaction { state in
+            guard state.installation == before.state.installation,
+                  state.signupOverflow?.removeValue(forKey: attempt) != nil else { return ((), false) }
+            try state.advance()
+            return ((), true)
+        }
+    }
+
+    func suppressConsumedSignup(_ email: String, after before: DeviceSnapshot) {
+        context.suppressSignup(email: email, installation: before.state.installation, generation: before.localAuthGeneration)
+    }
+
+    private func signupAttempts(in state: DeviceState) -> [DeviceAttempt] {
+        let formatter = ISO8601DateFormatter()
+        let overflow = state.acceptedOverflowEmails?.compactMap { id, email -> DeviceAttempt? in
+            guard let expiry = state.signupOverflow?[id] else { return nil }
+            let acceptedAt = Date(timeIntervalSince1970: Double(expiry - DeviceLimits.attemptLifetime))
+            let expiresAt = Date(timeIntervalSince1970: Double(expiry))
+            return DeviceAttempt(id: id, email: email, screen: id, acceptedAt: formatter.string(from: acceptedAt),
+                                 expiresAt: formatter.string(from: expiresAt), sequence: 0)
+        } ?? []
+        let persisted = state.attempts + overflow
+        return persisted + context.pendingSignups(generation: state.authGeneration)
+            .filter { item in !persisted.contains { $0.id == item.id } }
+    }
+
+    private func removeSignups(email: String, from state: inout DeviceState) {
+        let ids = Set(signupAttempts(in: state).filter { $0.email == email }.map(\.id))
+        let reservations = context.reservations(for: ids)
+        state.attempts.removeAll { $0.email == email }
+        if let overflow = state.signupOverflow {
+            let retained = overflow.filter { !ids.contains($0.key) && !reservations.contains($0.key) }
+            state.signupOverflow = retained.isEmpty ? nil : retained
+        }
+    }
+
     public func discardAttempt(_ attempt: DeviceAttempt, ifGeneration: UInt64) async throws -> Bool {
         try transaction { state in
             guard state.generation == ifGeneration else { return (false, false) }
@@ -661,6 +896,51 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
             state.attempts.remove(at: index)
             try state.advance()
             return (true, true)
+        }
+    }
+
+    #if CHICKINFRY_CONFORMANCE
+    @_spi(Conformance)
+    public func signupFixture(age: Bool) throws -> Int {
+        try transactionWithFiles(pruneBeforeWrite: false) { state, _ in
+            let count = state.attempts.count
+            if age {
+                guard count == 1, let attempt = state.attempts.first else { throw ClientError.invalidArgument }
+                let formatter = ISO8601DateFormatter()
+                let started = try deviceDate(attempt.acceptedAt).addingTimeInterval(-86_400)
+                state.attempts[0] = DeviceAttempt(id: attempt.id, email: attempt.email, screen: attempt.screen,
+                    acceptedAt: formatter.string(from: started), expiresAt: attempt.expiresAt, sequence: attempt.sequence)
+                try state.advance()
+            }
+            return (count, age)
+        }
+    }
+    #endif
+
+    func singleSignupAttempt(now: Date = Date()) throws -> String? {
+        try transaction { state in
+            let time = Int64(now.timeIntervalSince1970)
+            guard time >= state.observedAt else { return (nil, false) }
+            let count = state.attempts.count
+            let overflow = state.signupOverflow
+            try state.prune(now: time)
+            let changed = count != state.attempts.count || overflow != state.signupOverflow
+            let knownOverflow = state.signupOverflow.map { overflow in
+                let unresolved = overflow.filter { state.acceptedOverflowEmails?[$0.key] == nil }
+                return context.knowsSignups(unresolved.keys, generation: state.authGeneration)
+            } ?? true
+            guard state.authenticationSwitches.isEmpty, !state.refreshUncertain, knownOverflow else {
+                return (nil, changed)
+            }
+            let consumed = context.consumedSignups(generation: state.authGeneration)
+            let live = try signupAttempts(in: state).filter { try $0.expiry() > time && !consumed.contains($0.email) }
+            let id: String?
+            if live.count == 1, try deviceTimestamp(live[0].acceptedAt) <= time {
+                id = live[0].id
+            } else {
+                id = nil
+            }
+            return (id, changed)
         }
     }
 
@@ -685,11 +965,12 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
         try transactionWithFiles { state, _ in try action(&state) }
     }
 
-    private func transactionWithFiles<Value>(purgeReadCache: Bool = false,
+    private func transactionWithFiles<Value>(purgeReadCache: Bool = false, pruneBeforeWrite: Bool = true,
                                               _ action: (inout DeviceState, DeviceFiles?) throws -> (Value, Bool)) throws -> Value {
         try context.check()
         if case .some(.disabled) = persist {
             var state = memory
+            if let installation = state.installation { _ = context.bindInstallation(installation) }
             let (value, changed) = try action(&state, nil)
             if changed { _ = try state.encoded(); memory = state }
             return value
@@ -723,10 +1004,11 @@ public actor DeviceSessionStore: SessionStore, DeviceRefreshing, DeviceAuthentic
             boundInstallation = identity.installation
             let bytes = try read(identity: identity, files: files)
             var state = try decode(bytes, identity: identity)
+            _ = context.bindInstallation(identity.installation)
             try files.discardPendingWrites()
             let (value, changed) = try action(&state, files)
             if changed {
-                try state.prune(now: Int64(Date().timeIntervalSince1970))
+                if pruneBeforeWrite { try state.prune(now: Int64(Date().timeIntervalSince1970)) }
                 try write(state.encoded(), identity: identity, files: files, creating: false)
                 if purgeReadCache {
                     // Commit the session fence first so a failed cache deletion cannot restore access.
